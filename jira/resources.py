@@ -10,12 +10,15 @@ import json
 import logging
 import re
 import time
+import warnings
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import ParseResult, urlparse, urlunparse
 
 from requests import Response
 from requests.structures import CaseInsensitiveDict
 
+from jira.exceptions import JIRAError
 from jira.resilientsession import ResilientSession, parse_errors
 from jira.utils import json_loads, remove_empty_attributes, threaded_requests
 
@@ -35,6 +38,7 @@ __all__ = (
     "Resource",
     "Issue",
     "Comment",
+    "CommentProperty",
     "Project",
     "Attachment",
     "Component",
@@ -156,10 +160,11 @@ class Resource:
         Returns:
             str
         """
-        if self.raw:
+        raw = getattr(self, "raw", None)
+        if raw:
             for name in self._READABLE_IDS:
-                if name in self.raw:
-                    pretty_name = str(self.raw[name])
+                if name in raw:
+                    pretty_name = str(raw[name])
                     # Include any child to support nested select fields.
                     if hasattr(self, "child"):
                         pretty_name += " - " + str(self.child)
@@ -175,10 +180,11 @@ class Resource:
             str
         """
         names: list[str] = []
-        if self.raw:
+        raw = getattr(self, "raw", None)
+        if raw:
             for name in self._READABLE_IDS:
-                if name in self.raw:
-                    names.append(name + "=" + repr(self.raw[name]))
+                if name in raw:
+                    names.append(name + "=" + repr(raw[name]))
         if not names:
             return f"<JIRA {self.__class__.__name__} at {id(self)}>"
         return f"<JIRA {self.__class__.__name__}: {', '.join(names)}>"
@@ -195,6 +201,9 @@ class Resource:
         Returns:
             Any: Attribute value.
         """
+        if item == "raw":
+            # Only reached when raw is unset; the fallback below reads self.raw.
+            raise AttributeError(f"{self.__class__!r} object has no attribute 'raw'")
         try:
             return self[item]  # type: ignore
         except Exception as e:
@@ -209,7 +218,7 @@ class Resource:
         """Pickling the resource."""
         return vars(self)
 
-    def __setstate__(self, raw_pickled: dict[str, Any]):
+    def __setstate__(self, raw_pickled: dict[str, Any]) -> None:
         """Unpickling of the resource."""
         # https://stackoverflow.com/a/50888571/7724187
         vars(self).update(raw_pickled)
@@ -245,13 +254,13 @@ class Resource:
 
     def find(
         self,
-        id: tuple[str, ...] | int | str,
+        id: tuple[str | int, ...] | int | str,
         params: dict[str, str] | None = None,
-    ):
+    ) -> None:
         """Finds a resource based on the input parameters.
 
         Args:
-            id (Union[Tuple[str, str], int, str]): id
+            id (tuple[str | int, ...] | int | str): id
             params (Optional[Dict[str, str]]): params
         """
         if params is None:
@@ -268,7 +277,7 @@ class Resource:
         self,
         url: str,
         params: dict[str, str] | None = None,
-    ):
+    ) -> None:
         """Finds a resource on the specified url.
 
         The resource is loaded with the JSON data returned by doing a
@@ -318,7 +327,7 @@ class Resource:
         jira: JIRA | None = None,
         notify: bool = True,
         **kwargs: Any,
-    ):
+    ) -> None:
         """Update this resource on the server.
 
         Keyword arguments are marshalled into a dict before being sent. If this resource doesn't support ``PUT``, a :py:exc:`.JIRAError`
@@ -455,10 +464,10 @@ class Resource:
     def _load(
         self,
         url: str,
-        headers=CaseInsensitiveDict(),
+        headers: CaseInsensitiveDict[str] = CaseInsensitiveDict(),
         params: dict[str, str] | None = None,
         path: str | None = None,
-    ):
+    ) -> None:
         """Load a resource.
 
         Args:
@@ -480,7 +489,7 @@ class Resource:
             j = j[path]
         self._parse_raw(j)
 
-    def _parse_raw(self, raw: dict[str, Any]):
+    def _parse_raw(self, raw: dict[str, Any]) -> None:
         """Parse a raw dictionary to create a resource.
 
         Args:
@@ -491,7 +500,9 @@ class Resource:
             raise NotImplementedError(f"We cannot instantiate empty resources: {raw}")
         dict2resource(raw, self, self._options, self._session)
 
-    def _default_headers(self, user_headers):
+    def _default_headers(
+        self, user_headers: dict[str, str]
+    ) -> CaseInsensitiveDict[str]:
         # result = dict(user_headers)
         # result['accept'] = 'application/json'
         return CaseInsensitiveDict(
@@ -511,14 +522,13 @@ class Attachment(Resource):
         Resource.__init__(self, "attachment/{0}", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
-    def get(self):
-        """Return the file content as a string."""
+    def get(self) -> bytes:
+        """Return the file content as bytes."""
         r = self._session.get(self.content, headers={"Accept": "*/*"})
         return r.content
 
-    def iter_content(self, chunk_size=1024):
+    def iter_content(self, chunk_size: int = 1024) -> Iterator[bytes]:
         """Return the file content as an iterable stream."""
         r = self._session.get(self.content, stream=True)
         return r.iter_content(chunk_size)
@@ -536,9 +546,8 @@ class Component(Resource):
         Resource.__init__(self, "component/{0}", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
-    def delete(self, moveIssuesTo: str | None = None):  # type: ignore[override]
+    def delete(self, moveIssuesTo: str | None = None) -> None:  # type: ignore[override]
         """Delete this component from the server.
 
         Args:
@@ -563,7 +572,6 @@ class CustomFieldOption(Resource):
         Resource.__init__(self, "customFieldOption/{0}", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class Dashboard(Resource):
@@ -579,7 +587,6 @@ class Dashboard(Resource):
         if raw:
             self._parse_raw(raw)
         self.gadgets: list[DashboardGadget] = []
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class DashboardItemPropertyKey(Resource):
@@ -594,7 +601,6 @@ class DashboardItemPropertyKey(Resource):
         Resource.__init__(self, "dashboard/{0}/items/{1}/properties", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class DashboardItemProperty(Resource):
@@ -611,7 +617,6 @@ class DashboardItemProperty(Resource):
         )
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
     def update(  # type: ignore[override] # incompatible supertype ignored
         self, dashboard_id: str, item_id: str, value: dict[str, Any]
@@ -629,6 +634,10 @@ class DashboardItemProperty(Resource):
         Returns:
           DashboardItemProperty
         """
+        if self.raw is None:
+            raise JIRAError(
+                "Cannot update a dashboard item property that was not loaded"
+            )
         options = self._options.copy()
         options["path"] = (
             f"dashboard/{dashboard_id}/items/{item_id}/properties/{self.key}"
@@ -670,7 +679,6 @@ class DashboardGadget(Resource):
         if raw:
             self._parse_raw(raw)
         self.item_properties: list[DashboardItemProperty] = []
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
     def update(  # type: ignore[override] # incompatible supertype ignored
         self,
@@ -699,7 +707,11 @@ class DashboardGadget(Resource):
           ``DashboardGadget``
         """
         data = remove_empty_attributes(
-            {"color": color, "position": position, "title": title}
+            {
+                "color": color,
+                "position": position,
+                "title": title,
+            }
         )
         options = self._options.copy()
         options["path"] = f"dashboard/{dashboard_id}/gadget/{self.id}"
@@ -745,7 +757,6 @@ class Field(Resource):
         Resource.__init__(self, "field/{0}", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class Filter(Resource):
@@ -760,7 +771,6 @@ class Filter(Resource):
         Resource.__init__(self, "filter/{0}", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class Issue(Resource):
@@ -775,7 +785,7 @@ class Issue(Resource):
             def __init__(self) -> None:
                 self.worklogs: list[Worklog] = []
 
-        def __init__(self):
+        def __init__(self) -> None:
             self.assignee: UnknownResource | None = None
             self.attachment: list[Attachment] = []
             self.comment = self._Comment()
@@ -812,7 +822,6 @@ class Issue(Resource):
         self.key: str
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
     def update(  # type: ignore[override] # incompatible supertype ignored
         self,
@@ -821,8 +830,8 @@ class Issue(Resource):
         async_: bool | None = None,
         jira: JIRA | None = None,
         notify: bool = True,
-        **fieldargs,
-    ):
+        **fieldargs: Any,
+    ) -> None:
         """Update this issue on the server.
 
         Each keyword argument (other than the predefined ones) is treated as a field name and the argument's value is treated as
@@ -893,18 +902,31 @@ class Issue(Resource):
         else:
             return getattr(self.fields, field_name)
 
-    def add_field_value(self, field: str, value: str):
+    def add_field_value(self, field: str, value: Any) -> None:
         """Add a value to a field that supports multiple values, without resetting the existing values.
 
         This should work with: labels, multiple checkbox lists, multiple select
 
         Args:
             field (str): The field name
-            value (str): The field's value
+            value (Any): The field's value
         """
         super().update(fields={"update": {field: [{"add": value}]}})
 
-    def delete(self, deleteSubtasks=False):
+    def remove_field_value(self, field: str, value: Any) -> None:
+        """Remove a value from a field that supports multiple values, without resetting the existing values.
+
+        This should work with: labels, multiple checkbox lists, multiple select
+
+        Args:
+            field (str): The field name
+            value (Any): The field's value
+        """
+        super().update(fields={"update": {field: [{"remove": value}]}})
+
+    def delete(  # type: ignore[override] # named options, not a params dict
+        self, deleteSubtasks: bool = False
+    ) -> None:
         """Delete this issue from the server.
 
         Args:
@@ -912,8 +934,8 @@ class Issue(Resource):
         """
         super().delete(params={"deleteSubtasks": deleteSubtasks})
 
-    def permalink(self):
-        """Get the URL of the issue, the browsable one not the REST one.
+    def permalink(self) -> str:
+        """Get the URL of the issue, the browser aimed one not the REST one.
 
         Returns:
             str: URL of the issue
@@ -933,7 +955,6 @@ class Comment(Resource):
         Resource.__init__(self, "issue/{0}/comment/{1}", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
     def update(  # type: ignore[override]
         # The above ignore is added because we've added new parameters and order of
@@ -947,7 +968,7 @@ class Comment(Resource):
         visibility: dict[str, str] | None = None,
         is_internal: bool = False,
         notify: bool = True,
-    ):
+    ) -> None:
         """Update a comment.
 
         Keyword arguments are marshalled into a dict before being sent.
@@ -989,7 +1010,29 @@ class PinnedComment(Resource):
         Resource.__init__(self, "issue/{0}/pinned-comments", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
+
+
+class CommentProperty(Resource):
+    """Custom data against a comment."""
+
+    def __init__(
+        self,
+        options: dict[str, str],
+        session: ResilientSession,
+        raw: dict[str, Any] | None = None,
+    ):
+        Resource.__init__(self, "comment/{0}/properties/{1}", options, session)
+        if raw:
+            self._parse_raw(raw)
+
+    def _find_by_url(
+        self,
+        url: str,
+        params: dict[str, str] | None = None,
+    ) -> None:
+        super()._find_by_url(url, params)
+        # A CommentProperty never returns "self" identifier, set it
+        self.self = url
 
 
 class RemoteLink(Resource):
@@ -1004,15 +1047,14 @@ class RemoteLink(Resource):
         Resource.__init__(self, "issue/{0}/remotelink/{1}", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
     def update(  # type: ignore[override]
         self,
         object: dict[str, Any] | None,
-        globalId=None,
-        application=None,
-        relationship=None,
-    ):
+        globalId: str | None = None,
+        application: dict[str, Any] | None = None,
+        relationship: str | None = None,
+    ) -> None:
         """Update a RemoteLink. 'object' is required.
 
         For definitions of the allowable fields for 'object' and the keyword arguments 'globalId', 'application' and 'relationship',
@@ -1024,7 +1066,7 @@ class RemoteLink(Resource):
             application: application information for the link (see the above link for details)
             relationship: relationship description for the link (see the above link for details)
         """
-        data = {"object": object}
+        data: dict[str, Any] = {"object": object}
         if globalId is not None:
             data["globalId"] = globalId
         if application is not None:
@@ -1033,7 +1075,7 @@ class RemoteLink(Resource):
             data["relationship"] = relationship
 
         # https://github.com/pycontribs/jira/issues/1881
-        super().update(**data)  # type: ignore[arg-type]
+        super().update(**data)
 
 
 class Votes(Resource):
@@ -1048,77 +1090,100 @@ class Votes(Resource):
         Resource.__init__(self, "issue/{0}/votes", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class IssueTypeScheme(Resource):
     """An issue type scheme."""
 
-    def __init__(self, options, session, raw=None):
+    def __init__(
+        self,
+        options: dict[str, str],
+        session: ResilientSession,
+        raw: dict[str, Any] | None = None,
+    ):
         Resource.__init__(self, "issuetypescheme", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class IssueSecurityLevelScheme(Resource):
     """IssueSecurityLevelScheme information on a project."""
 
-    def __init__(self, options, session, raw=None):
+    def __init__(
+        self,
+        options: dict[str, str],
+        session: ResilientSession,
+        raw: dict[str, Any] | None = None,
+    ):
         Resource.__init__(
             self, "project/{0}/issuesecuritylevelscheme?expand=user", options, session
         )
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class NotificationScheme(Resource):
     """NotificationScheme information on a project."""
 
-    def __init__(self, options, session, raw=None):
+    def __init__(
+        self,
+        options: dict[str, str],
+        session: ResilientSession,
+        raw: dict[str, Any] | None = None,
+    ):
         Resource.__init__(
             self, "project/{0}/notificationscheme?expand=user", options, session
         )
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class PermissionScheme(Resource):
     """Permissionscheme information on a project."""
 
-    def __init__(self, options, session, raw=None):
+    def __init__(
+        self,
+        options: dict[str, str],
+        session: ResilientSession,
+        raw: dict[str, Any] | None = None,
+    ):
         Resource.__init__(
             self, "project/{0}/permissionscheme?expand=user", options, session
         )
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class PriorityScheme(Resource):
     """PriorityScheme information on a project."""
 
-    def __init__(self, options, session, raw=None):
+    def __init__(
+        self,
+        options: dict[str, str],
+        session: ResilientSession,
+        raw: dict[str, Any] | None = None,
+    ):
         Resource.__init__(
             self, "project/{0}/priorityscheme?expand=user", options, session
         )
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class WorkflowScheme(Resource):
     """WorkflowScheme information on a project."""
 
-    def __init__(self, options, session, raw=None):
+    def __init__(
+        self,
+        options: dict[str, str],
+        session: ResilientSession,
+        raw: dict[str, Any] | None = None,
+    ):
         Resource.__init__(
             self, "project/{0}/workflowscheme?expand=user", options, session
         )
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class Watchers(Resource):
@@ -1133,9 +1198,8 @@ class Watchers(Resource):
         Resource.__init__(self, "issue/{0}/watchers", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
-    def delete(self, username):  # type: ignore[override]
+    def delete(self, username: str) -> None:  # type: ignore[override]
         """Remove the specified user from the watchers list."""
         super().delete(params={"username": username})
 
@@ -1151,7 +1215,6 @@ class TimeTracking(Resource):
         self.remainingEstimate = None
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class Worklog(Resource):
@@ -1166,11 +1229,13 @@ class Worklog(Resource):
         Resource.__init__(self, "issue/{0}/worklog/{1}", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
     def delete(  # type: ignore[override]
-        self, adjustEstimate: str | None = None, newEstimate=None, increaseBy=None
-    ):
+        self,
+        adjustEstimate: str | None = None,
+        newEstimate: str | None = None,
+        increaseBy: str | None = None,
+    ) -> None:
         """Delete this worklog entry from its associated issue.
 
         Args:
@@ -1203,13 +1268,12 @@ class IssueProperty(Resource):
         Resource.__init__(self, "issue/{0}/properties/{1}", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
     def _find_by_url(
         self,
         url: str,
         params: dict[str, str] | None = None,
-    ):
+    ) -> None:
         super()._find_by_url(url, params)
         # An IssueProperty never returns "self" identifier, set it
         self.self = url
@@ -1227,7 +1291,6 @@ class IssueLink(Resource):
         Resource.__init__(self, "issueLink/{0}", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class IssueLinkType(Resource):
@@ -1242,7 +1305,6 @@ class IssueLinkType(Resource):
         Resource.__init__(self, "issueLinkType/{0}", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class IssueType(Resource):
@@ -1257,7 +1319,6 @@ class IssueType(Resource):
         Resource.__init__(self, "issuetype/{0}", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class Priority(Resource):
@@ -1272,7 +1333,6 @@ class Priority(Resource):
         Resource.__init__(self, "priority/{0}", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class Project(Resource):
@@ -1287,7 +1347,6 @@ class Project(Resource):
         Resource.__init__(self, "project/{0}", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class Role(Resource):
@@ -1302,13 +1361,12 @@ class Role(Resource):
         Resource.__init__(self, "project/{0}/role/{1}", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
     def update(  # type: ignore[override]
         self,
         users: str | list | tuple | None = None,
         groups: str | list | tuple | None = None,
-    ):
+    ) -> None:
         """Add the specified users or groups to this project role. One of ``users`` or ``groups`` must be specified.
 
         Args:
@@ -1322,6 +1380,7 @@ class Role(Resource):
 
         data = {
             "id": self.id,
+            # cspell:ignore categorisedactors
             "categorisedActors": {
                 "atlassian-user-role-actor": users,
                 "atlassian-group-role-actor": groups,
@@ -1334,7 +1393,7 @@ class Role(Resource):
         self,
         users: str | list | tuple | None = None,
         groups: str | list | tuple | None = None,
-    ):
+    ) -> None:
         """Add the specified users or groups to this project role. One of ``users`` or ``groups`` must be specified.
 
         Args:
@@ -1362,7 +1421,6 @@ class Resolution(Resource):
         Resource.__init__(self, "resolution/{0}", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class SecurityLevel(Resource):
@@ -1377,7 +1435,6 @@ class SecurityLevel(Resource):
         Resource.__init__(self, "securitylevel/{0}", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class Status(Resource):
@@ -1392,7 +1449,6 @@ class Status(Resource):
         Resource.__init__(self, "status/{0}", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class StatusCategory(Resource):
@@ -1407,7 +1463,6 @@ class StatusCategory(Resource):
         Resource.__init__(self, "statuscategory/{0}", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class User(Resource):
@@ -1428,7 +1483,6 @@ class User(Resource):
         Resource.__init__(self, f"user?{_query_param}" + "={0}", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class Group(Resource):
@@ -1443,7 +1497,6 @@ class Group(Resource):
         Resource.__init__(self, "group?groupname={0}", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class Version(Resource):
@@ -1458,9 +1511,12 @@ class Version(Resource):
         Resource.__init__(self, "version/{0}", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
-    def delete(self, moveFixIssuesTo=None, moveAffectedIssuesTo=None):
+    def delete(  # type: ignore[override] # named options, not a params dict
+        self,
+        moveFixIssuesTo: str | None = None,
+        moveAffectedIssuesTo: str | None = None,
+    ) -> Response | None:
         """Delete this project version from the server.
 
         If neither of the arguments are specified, the version is removed from all issues it is attached to.
@@ -1478,7 +1534,7 @@ class Version(Resource):
         return super().delete(params)
 
     # TODO: https://github.com/pycontribs/jira/issues/1881
-    def update(self, **kwargs):  # type: ignore[override]
+    def update(self, **kwargs: Any) -> None:  # type: ignore[override]
         """Update this project version from the server. It is prior used to archive versions.
 
         Refer to Atlassian REST API `documentation`_.
@@ -1530,7 +1586,6 @@ class AgileResource(Resource):
         Resource.__init__(self, path, options, session, self.AGILE_BASE_URL)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class Sprint(AgileResource):
@@ -1554,7 +1609,7 @@ class Board(AgileResource):
         session: ResilientSession,
         raw: dict[str, Any] | None = None,
     ):
-        AgileResource.__init__(self, "board/{id}", options, session, raw)
+        AgileResource.__init__(self, "board/{0}", options, session, raw)
 
 
 # Service Desk
@@ -1574,7 +1629,6 @@ class Customer(Resource):
         )
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class ServiceDesk(Resource):
@@ -1595,7 +1649,6 @@ class ServiceDesk(Resource):
         )
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 class RequestType(Resource):
@@ -1617,15 +1670,58 @@ class RequestType(Resource):
 
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 # Utilities
 
 
+def _underscore_aliases(
+    raw: dict[str, Any], top: PropertyHolder | Resource
+) -> dict[str, str]:
+    """Map keys containing spaces to underscore aliases, for dot notation access.
+
+    Some fields, such as the Xray test step's ``"expected result"``, have spaces in
+    their keys, so their attributes are only reachable through ``getattr``.
+
+    A key gets no alias when replacing its spaces does not give a public identifier
+    (for example a leading space, which would give a private ``_name``). An alias
+    that would hide another raw key, an attribute of ``top``'s class, or another
+    spaced key's alias is not added either, and a ``UserWarning`` names the keys.
+    """
+    claims: dict[str, list[str]] = {}
+    for key in raw:
+        if not isinstance(key, str) or " " not in key:
+            continue
+        alias = key.replace(" ", "_")
+        if alias.isidentifier() and not alias.startswith("_"):
+            claims.setdefault(alias, []).append(key)
+
+    aliases: dict[str, str] = {}
+    for alias, keys in claims.items():
+        if alias in raw:
+            clash = f"it clashes with the existing key {alias!r}"
+        elif len(keys) > 1:
+            clash = f"keys {sorted(keys)!r} all map to it"
+        elif hasattr(type(top), alias):
+            clash = f"{type(top).__name__} already defines it"
+        else:
+            aliases[keys[0]] = alias
+            continue
+        warnings.warn(
+            f"Not adding attribute alias {alias!r}: {clash}. "
+            f"Read {keys[0]!r} with getattr() instead.",
+            UserWarning,
+            stacklevel=2,
+        )
+    return aliases
+
+
 def dict2resource(
-    raw: dict[str, Any], top=None, options=None, session=None
-) -> PropertyHolder | type[Resource]:
+    raw: dict[str, Any],
+    top: PropertyHolder | Resource | None = None,
+    options: dict[str, Any] | None = None,
+    session: ResilientSession | None = None,
+) -> PropertyHolder | Resource:
     """Convert a dictionary into a Jira Resource object.
 
     Recursively walks a dict structure, transforming the properties into attributes on a new ``Resource`` object of the appropriate type
@@ -1634,25 +1730,25 @@ def dict2resource(
     if top is None:
         top = PropertyHolder()
 
+    # The signature allows None for options and session, but every caller passes
+    # both and the resource constructors require them, hence the arg-type ignores.
     seqs = tuple, list, set, frozenset
+    aliases = _underscore_aliases(raw, top)
     for i, j in raw.items():
+        value: Any
         if isinstance(j, dict):
             if "self" in j:
                 # to try and help mypy know that cls_for_resource can never be 'Resource'
                 resource_class = cast(type[Resource], cls_for_resource(j["self"]))
-                resource = cast(
-                    type[Resource],
-                    resource_class(  # type: ignore
-                        options=options,
-                        session=session,
-                        raw=j,  # type: ignore
-                    ),
+                value = resource_class(  # type: ignore
+                    options=options,  # type: ignore[arg-type]
+                    session=session,  # type: ignore[arg-type]
+                    raw=j,
                 )
-                setattr(top, i, resource)
             elif i == "timetracking":
-                setattr(top, "timetracking", TimeTracking(options, session, j))
+                value = TimeTracking(options, session, j)  # type: ignore[arg-type]
             else:
-                setattr(top, i, dict2resource(j, options=options, session=session))
+                value = dict2resource(j, options=options, session=session)
         elif isinstance(j, seqs):
             j = cast(list[dict[str, Any]], j)  # help mypy
             seq_list: list[Any] = []
@@ -1666,9 +1762,9 @@ def dict2resource(
                         resource = cast(
                             type[Resource],
                             resource_class(  # type: ignore
-                                options=options,
-                                session=session,
-                                raw=seq_elem,  # type: ignore
+                                options=options,  # type: ignore[arg-type]
+                                session=session,  # type: ignore[arg-type]
+                                raw=seq_elem,
                             ),
                         )
                         seq_list.append(resource)
@@ -1678,9 +1774,12 @@ def dict2resource(
                         )
                 else:
                     seq_list.append(seq_elem)
-            setattr(top, i, seq_list)
+            value = seq_list
         else:
-            setattr(top, i, j)
+            value = j
+        setattr(top, i, value)
+        if i in aliases:
+            setattr(top, aliases[i], value)
     return top
 
 
@@ -1693,9 +1792,10 @@ resource_class_map: dict[str, type[Resource]] = {
     r"dashboard/[^/]+/items/[^/]+/properties+$": DashboardItemPropertyKey,
     r"dashboard/[^/]+/items/[^/]+/properties/[^/]+$": DashboardItemProperty,
     r"dashboard/[^/]+/gadget/[^/]+$": DashboardGadget,
-    r"filter/[^/]$": Filter,
+    r"filter/[^/]+$": Filter,
     r"issue/[^/]+$": Issue,
     r"issue/[^/]+/comment/[^/]+$": Comment,
+    r"comment/[^/]+/properties/[^/]+$": CommentProperty,
     r"issue/[^/]+/pinned-comments$": PinnedComment,
     r"issue/[^/]+/votes$": Votes,
     r"issue/[^/]+/watchers$": Watchers,
@@ -1738,7 +1838,6 @@ class UnknownResource(Resource):
         Resource.__init__(self, "unknown{0}", options, session)
         if raw:
             self._parse_raw(raw)
-        self.raw: dict[str, Any] = cast(dict[str, Any], self.raw)
 
 
 def cls_for_resource(resource_literal: str) -> type[Resource]:

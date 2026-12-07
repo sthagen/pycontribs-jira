@@ -4,6 +4,8 @@ import pytest
 
 from jira.client import QshGenerator
 
+pytestmark = pytest.mark.unit
+
 
 class MockRequest:
     def __init__(self, method, url):

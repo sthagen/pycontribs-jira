@@ -2,8 +2,17 @@ from __future__ import annotations
 
 import logging
 
+import pytest
+
+import jira.client
 from jira.exceptions import JIRAError
-from tests.conftest import JiraTestCase, find_by_key, find_by_key_value
+from jira.resources import Issue
+from tests.conftest import (
+    JiraTestCase,
+    allow_on_cloud,
+    find_by_key,
+    find_by_key_value,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -20,16 +29,19 @@ class IssueTests(JiraTestCase):
         self.assertEqual(issue.key, self.issue_1)
         self.assertEqual(issue.fields.summary, f"issue 1 from {self.project_b}")
 
+    @allow_on_cloud
     def test_issue_search_finds_issue(self):
         issues = self.jira.search_issues(f"key={self.issue_1}")
         self.assertEqual(self.issue_1, issues[0].key)
 
+    @allow_on_cloud
     def test_issue_search_return_type(self):
         issues = self.jira.search_issues(f"key={self.issue_1}")
         self.assertIsInstance(issues, list)
         issues = self.jira.search_issues(f"key={self.issue_1}", json_result=True)
         self.assertIsInstance(issues, dict)
 
+    @allow_on_cloud
     def test_issue_search_only_includes_provided_fields(self):
         issues = self.jira.search_issues(
             f"key={self.issue_1}", fields="comment,assignee"
@@ -38,6 +50,7 @@ class IssueTests(JiraTestCase):
         self.assertTrue(hasattr(issues[0].fields, "assignee"))
         self.assertFalse(hasattr(issues[0].fields, "reporter"))
 
+    @allow_on_cloud
     def test_issue_search_default_behaviour_included_fields(self):
         search_str = f"key={self.issue_1}"
         issues = self.jira.search_issues(search_str)
@@ -50,6 +63,7 @@ class IssueTests(JiraTestCase):
             self.jira.search_issues(search_str, fields=None),
         )
 
+    @allow_on_cloud
     def test_issue_get_field(self):
         issue = self.jira.issue(self.issue_1)
         self.assertEqual(
@@ -62,6 +76,7 @@ class IssueTests(JiraTestCase):
         with self.assertRaisesRegex(AttributeError, "customfield_1234"):
             issue.get_field("customfield_1234")
 
+    @allow_on_cloud
     def test_issue_field_limiting(self):
         issue = self.jira.issue(self.issue_2, fields="summary,comment")
         self.assertEqual(issue.fields.summary, f"issue 2 from {self.project_b}")
@@ -76,6 +91,15 @@ class IssueTests(JiraTestCase):
         comment2.delete()
         comment3.delete()
 
+    @allow_on_cloud
+    def test_issue_fields_by_jql_name(self):
+        issue = self.jira.issue(self.issue_1, fields="due")
+        raw_fields = issue.raw["fields"]
+        self.assertIn("duedate", raw_fields)
+        self.assertNotIn("summary", raw_fields)
+        self.assertEqual(raw_fields["due"], raw_fields["duedate"])
+
+    @allow_on_cloud
     def test_issue_equal(self):
         issue1 = self.jira.issue(self.issue_1)
         issue2 = self.jira.issue(self.issue_2)
@@ -84,6 +108,7 @@ class IssueTests(JiraTestCase):
         self.assertTrue(issue1 == issues[0])
         self.assertFalse(issue2 == issues[0])
 
+    @allow_on_cloud
     def test_issue_expand(self):
         issue = self.jira.issue(self.issue_1, expand="editmeta,schema")
         self.assertTrue(hasattr(issue, "editmeta"))
@@ -91,6 +116,7 @@ class IssueTests(JiraTestCase):
         # testing for changelog is not reliable because it may exist or not based on test order
         # self.assertFalse(hasattr(issue, 'changelog'))
 
+    @allow_on_cloud
     def test_create_issue_with_fieldargs(self):
         issue = self.jira.create_issue(
             summary="Test issue created",
@@ -105,6 +131,7 @@ class IssueTests(JiraTestCase):
         # self.assertEqual(issue.fields.customfield_10022, 'XSS')
         issue.delete()
 
+    @allow_on_cloud
     def test_create_issue_with_fielddict(self):
         fields = {
             "summary": "Issue created from field dict",
@@ -123,6 +150,7 @@ class IssueTests(JiraTestCase):
         self.assertEqual(issue.fields.priority.name, "High")
         issue.delete()
 
+    @allow_on_cloud
     def test_create_issue_without_prefetch(self):
         issue = self.jira.create_issue(
             summary="Test issue created",
@@ -137,6 +165,7 @@ class IssueTests(JiraTestCase):
         assert "fields" not in issue.raw
         issue.delete()
 
+    @allow_on_cloud
     def test_create_issues(self):
         field_list = [
             {
@@ -232,6 +261,7 @@ class IssueTests(JiraTestCase):
             if issue["issue"] is not None:
                 issue["issue"].delete()
 
+    @allow_on_cloud
     def test_create_issues_without_prefetch(self):
         field_list = [
             dict(
@@ -281,6 +311,7 @@ class IssueTests(JiraTestCase):
         )
         self.assertEqual(issue.get_field("issuetype").name, dyn_it.name)
 
+    @allow_on_cloud
     def test_update_with_fieldargs(self):
         issue = self.jira.create_issue(
             summary="Test issue for updating with fieldargs",
@@ -301,6 +332,7 @@ class IssueTests(JiraTestCase):
         self.assertEqual(issue.fields.project.key, self.project_b)
         issue.delete()
 
+    @allow_on_cloud
     def test_update_with_fielddict(self):
         issue = self.jira.create_issue(
             summary="Test issue for updating with fielddict",
@@ -323,6 +355,29 @@ class IssueTests(JiraTestCase):
         self.assertEqual(issue.fields.priority.name, "High")
         issue.delete()
 
+    def test_add_remove_field_values(self):
+        issue = self.jira.create_issue(
+            summary="Test issue for updating labels",
+            project=self.project_b,
+            description="Label testing",
+            issuetype=self.test_manager.CI_JIRA_ISSUE,
+        )
+
+        labelarray = ["testLabel1"]
+        fields = {"labels": labelarray}
+
+        issue.update(fields=fields)
+        self.assertEqual(issue.fields.labels, ["testLabel1"])
+
+        issue.add_field_value("labels", "testLabel2")
+        self.assertEqual(issue.fields.labels, ["testLabel1", "testLabel2"])
+
+        issue.remove_field_value("labels", "testLabel1")
+        self.assertEqual(issue.fields.labels, ["testLabel2"])
+
+        issue.delete()
+
+    @allow_on_cloud
     def test_update_with_label(self):
         issue = self.jira.create_issue(
             summary="Test issue for updating labels",
@@ -353,6 +408,7 @@ class IssueTests(JiraTestCase):
         issue.update(fields=fields)
         self.assertEqual(issue.fields.labels, ["testLabel"])
 
+    @allow_on_cloud
     def test_update_with_bad_label(self):
         issue = self.jira.create_issue(
             summary="Test issue for updating bad labels",
@@ -367,9 +423,10 @@ class IssueTests(JiraTestCase):
 
         self.assertRaises(JIRAError, issue.update, fields=fields)
 
+    @allow_on_cloud
     def test_update_with_notify_false(self):
         issue = self.jira.create_issue(
-            summary="Test issue for updating wiith notify false",
+            summary="Test issue for updating with notify false",
             project=self.project_b,
             description="Will be updated shortly",
             issuetype={"name": "Bug"},
@@ -378,6 +435,7 @@ class IssueTests(JiraTestCase):
         self.assertEqual(issue.fields.description, "Now updated, but silently")
         issue.delete()
 
+    @allow_on_cloud
     def test_delete(self):
         issue = self.jira.create_issue(
             summary="Test issue created",
@@ -403,17 +461,20 @@ class IssueTests(JiraTestCase):
         issue.delete()
         self.assertRaises(JIRAError, self.jira.issue, key)
 
+    @allow_on_cloud
     def test_createmeta(self):
         meta = self.jira.createmeta()
         proj = find_by_key(meta["projects"], self.project_b)
         # we assume that this project should allow at least one issue type
         self.assertGreaterEqual(len(proj["issuetypes"]), 1)
 
+    @allow_on_cloud
     def test_createmeta_filter_by_projectkey_and_name(self):
         meta = self.jira.createmeta(projectKeys=self.project_b, issuetypeNames="Bug")
         self.assertEqual(len(meta["projects"]), 1)
         self.assertEqual(len(meta["projects"][0]["issuetypes"]), 1)
 
+    @allow_on_cloud
     def test_createmeta_filter_by_projectkeys_and_name(self):
         meta = self.jira.createmeta(
             projectKeys=(self.project_a, self.project_b), issuetypeNames="Task"
@@ -422,6 +483,7 @@ class IssueTests(JiraTestCase):
         for project in meta["projects"]:
             self.assertEqual(len(project["issuetypes"]), 1)
 
+    @allow_on_cloud
     def test_createmeta_filter_by_id(self):
         projects = self.jira.projects()
         proja = find_by_key_value(projects, self.project_a)
@@ -452,6 +514,7 @@ class IssueTests(JiraTestCase):
                 len(project["issuetypes"]), len(for_lookup_common_issue_ids)
             )
 
+    @allow_on_cloud
     def test_createmeta_expand(self):
         # limit to SCR project so the call returns promptly
         meta = self.jira.createmeta(
@@ -459,8 +522,16 @@ class IssueTests(JiraTestCase):
         )
         self.assertTrue("fields" in meta["projects"][0]["issuetypes"][0])
 
-    def test_assign_issue(self):
+    def test_assign_issue_username(self):
+        # Assign issue via username
         self.assertTrue(self.jira.assign_issue(self.issue_1, self.user_normal.name))
+        self.assertEqual(
+            self.jira.issue(self.issue_1).fields.assignee.name, self.user_normal.name
+        )
+
+    def test_assign_issue_user_obj(self):
+        # Assign issue via User object
+        self.assertTrue(self.jira.assign_issue(self.issue_1, self.user_normal))
         self.assertEqual(
             self.jira.issue(self.issue_1).fields.assignee.name, self.user_normal.name
         )
@@ -473,6 +544,7 @@ class IssueTests(JiraTestCase):
             self.jira.issue(self.issue_1).fields.assignee.name, self.user_normal.name
         )
 
+    @allow_on_cloud
     def test_assign_to_bad_issue_raises(self):
         self.assertRaises(JIRAError, self.jira.assign_issue, "NOPE-1", "notauser")
 
@@ -498,6 +570,7 @@ class IssueTests(JiraTestCase):
         # Then: the issue has the default assignee (the admin user)
         self.assertEqual(self.jira.issue(self.issue_1).fields.assignee, self.user_admin)
 
+    @allow_on_cloud
     def test_editmeta(self):
         expected_fields = {
             "assignee",
@@ -517,6 +590,7 @@ class IssueTests(JiraTestCase):
                 meta_field_set.intersection(expected_fields), expected_fields
             )
 
+    @allow_on_cloud
     def test_transitioning(self):
         # we check with both issue-as-string or issue-as-object
         transitions = []
@@ -557,21 +631,299 @@ class IssueTests(JiraTestCase):
         # self.assertEqual(issue.fields.assignee.name, self.test_manager.CI_JIRA_USER)
         # self.assertEqual(issue.fields.status.id, transition_id)
 
+    @allow_on_cloud
     def test_rank(self):
-        def get_issues_ordered_by_rank():
-            """Search for the issues, returned in the order determined by their rank."""
-            return self.jira.search_issues(
-                f"key in ({self.issue_1},{self.issue_2}) ORDER BY Rank ASC"
-            )
+        jql = f"key in ({self.issue_1},{self.issue_2}) ORDER BY Rank ASC"
+        issue_ids = [
+            int(self.jira.issue(key).id) for key in (self.issue_1, self.issue_2)
+        ]
+
+        def assert_ranked(expected):
+            if self.is_jira_cloud_ci:
+                issues = self.jira.enhanced_search_issues(
+                    jql, reconcileIssues=issue_ids
+                )
+            else:
+                issues = self.jira.search_issues(jql)
+            assert tuple(issue.key for issue in issues) == expected
 
         self.jira.rank(self.issue_1, next_issue=self.issue_2)
-        issues = get_issues_ordered_by_rank()
-        assert (issues[0].key, issues[1].key) == (self.issue_1, self.issue_2)
+        assert_ranked((self.issue_1, self.issue_2))
 
         self.jira.rank(self.issue_2, next_issue=self.issue_1)
-        issues = get_issues_ordered_by_rank()
-        assert (issues[0].key, issues[1].key) == (self.issue_2, self.issue_1)
+        assert_ranked((self.issue_2, self.issue_1))
 
         self.jira.rank(self.issue_2, prev_issue=self.issue_1)
-        issues = get_issues_ordered_by_rank()
-        assert (issues[0].key, issues[1].key) == (self.issue_1, self.issue_2)
+        assert_ranked((self.issue_1, self.issue_2))
+
+    def test_archive_and_unarchive_issue(self):
+        issue = self.jira.create_issue(
+            summary="Issue to archive",
+            project=self.project_b,
+            issuetype={"name": self.test_manager.CI_JIRA_ISSUE},
+        )
+        self.addCleanup(issue.delete)
+        jql = f"key = {issue.key}"
+
+        archived = self.jira.archive_issues([issue])
+        # Restore even if an assertion fails: Jira answers 403 to deleting an
+        # archived issue, so the cleanup above would fail too.
+        try:
+            self.assertEqual(archived, {"numberOfIssuesUpdated": 1, "errors": {}})
+            self.assertEqual(self.jira.search_issues(jql), [])
+        finally:
+            restored = self.jira.unarchive_issues([issue.key])
+
+        self.assertEqual(restored, {"numberOfIssuesUpdated": 1, "errors": {}})
+        self.assertEqual([i.key for i in self.jira.search_issues(jql)], [issue.key])
+
+
+_BASE = "https://jira.example.com/rest/api/2"
+
+
+@pytest.fixture()
+def field_server(requests_mock):
+    requests_mock.get(
+        f"{_BASE}/field",
+        json=[
+            {"id": "customfield_10001", "clauseNames": ["Story Points"]},
+            {"id": "customfield_10002", "clauseNames": ["Sprint"]},
+            {"id": "duedate", "clauseNames": ["due", "duedate"]},
+            {"id": "summary", "clauseNames": ["summary"]},
+        ],
+    )
+    requests_mock.get(
+        f"{_BASE}/issue/KEY-1",
+        json={
+            "id": "10000",
+            "key": "KEY-1",
+            "fields": {
+                "summary": "a summary",
+                "customfield_10001": 5,
+                "customfield_10002": "sprint 1",
+                "duedate": "2024-01-01",
+            },
+        },
+    )
+    return requests_mock
+
+
+@pytest.fixture()
+def client():
+    return jira.client.JIRA(
+        server="https://jira.example.com", get_server_info=False, validate=False
+    )
+
+
+def test_createmeta_issuetypes_pagination(cl_normal, slug):
+    """Test createmeta_issuetypes pagination kwargs"""
+    issue_types_resp = cl_normal.createmeta_issuetypes(slug, startAt=50, maxResults=100)
+    assert issue_types_resp["startAt"] == 50
+    assert issue_types_resp["maxResults"] == 100
+
+
+def test_createmeta_fieldtypes_pagination(cl_normal, slug):
+    """Test createmeta_fieldtypes pagination kwargs"""
+    issue_types = cl_normal.createmeta_issuetypes(slug)
+    assert issue_types["total"]
+    issue_type_id = issue_types["values"][-1]["id"]
+    field_types_resp = cl_normal.createmeta_fieldtypes(
+        projectIdOrKey=slug, issueTypeId=issue_type_id, startAt=50, maxResults=100
+    )
+    assert field_types_resp["startAt"] == 50
+    assert field_types_resp["maxResults"] == 100
+
+
+@pytest.mark.unit
+class TestIssueOffline:
+    @pytest.mark.parametrize(
+        "fields",
+        ["summary, Story Points", "summary,Story Points,", ["summary", "Story Points"]],
+        ids=["spaces", "trailing-comma", "list"],
+    )
+    def test_issue_translates_field_names(self, field_server, client, fields):
+        issue = client.issue("KEY-1", fields=fields)
+
+        assert field_server.last_request.qs["fields"] == ["summary,customfield_10001"]
+        assert issue.raw["fields"]["Story Points"] == 5
+        assert "Sprint" not in issue.raw["fields"]
+        assert "due" not in issue.raw["fields"]
+        if isinstance(fields, list):
+            assert fields == ["summary", "Story Points"]
+
+    @pytest.mark.parametrize(
+        "fields",
+        [None, "", ",", "-comment", "*all", "*navigable,-comment", ["*all"]],
+        ids=["none", "empty", "comma", "exclusion", "all", "mixed", "list"],
+    )
+    def test_issue_skips_field_lookup(self, field_server, client, fields):
+        client.issue("KEY-1", fields=fields)
+
+        paths = [r.path for r in field_server.request_history]
+        assert paths == ["/rest/api/2/issue/key-1"]
+
+    @pytest.mark.parametrize("is_cloud", [True, False], ids=["cloud", "server"])
+    @pytest.mark.parametrize(
+        "fields", [None, "*all", "*navigable,-comment"], ids=["default", "all", "mixed"]
+    )
+    def test_search_issues_skips_field_lookup_for_wildcards(
+        self, requests_mock, is_cloud, fields
+    ):
+        client = jira.client.JIRA(
+            server="https://jira.example.com", get_server_info=False, validate=False
+        )
+        if is_cloud:
+            client.deploymentType = "Cloud"
+        base = "https://jira.example.com/rest/api/2"
+        requests_mock.get(f"{base}/field", json=[])
+        requests_mock.get(f"{base}/search/jql", json={"issues": [], "isLast": True})
+        requests_mock.get(
+            f"{base}/search", json={"issues": [], "startAt": 0, "total": 0}
+        )
+
+        client.search_issues("project = KEY", fields=fields)
+
+        paths = [r.path for r in requests_mock.request_history]
+        assert "/rest/api/2/field" not in paths
+        assert len(paths) == 1
+
+    def test_search_issues_translates_named_fields(self, requests_mock):
+        client = jira.client.JIRA(
+            server="https://jira.example.com", get_server_info=False, validate=False
+        )
+        base = "https://jira.example.com/rest/api/2"
+        requests_mock.get(
+            f"{base}/field",
+            json=[{"id": "customfield_10001", "clauseNames": ["Story Points"]}],
+        )
+        requests_mock.get(
+            f"{base}/search", json={"issues": [], "startAt": 0, "total": 0}
+        )
+
+        client.search_issues("project = KEY", fields="summary,Story Points")
+
+        search = requests_mock.request_history[-1]
+        assert search.qs["fields"] == ["summary", "customfield_10001"]
+
+    def test_issue_remove_field_value_sends_remove_operation(self, requests_mock):
+        client = jira.client.JIRA(
+            server="https://jira.example.com", get_server_info=False, validate=False
+        )
+        url = "https://jira.example.com/rest/api/2/issue/10001"
+        raw = {"id": "10001", "key": "ABC-1", "self": url, "fields": {}}
+        requests_mock.put(url, status_code=204)
+        requests_mock.get(url, json=raw)
+        issue = Issue(client._options, client._session, raw=raw)
+
+        issue.remove_field_value("labels", "old-label")
+
+        put = next(r for r in requests_mock.request_history if r.method == "PUT")
+        assert put.json() == {"update": {"labels": [{"remove": "old-label"}]}}
+
+    @pytest.mark.parametrize(
+        "method, path", [("archive", "archive"), ("unarchive", "unarchive")]
+    )
+    def test_archive_issues_accepts_keys_and_issues(
+        self, offline_jira, requests_mock, method, path
+    ):
+        offline_jira.deploymentType = "Cloud"
+        url = f"https://jira.atlassian.com/rest/api/2/issue/{path}"
+        response = {"numberOfIssuesUpdated": 2, "errors": {}}
+        requests_mock.put(url, json=response)
+        issue = Issue(
+            offline_jira._options,
+            offline_jira._session,
+            raw={"id": "10002", "key": "ABC-2", "self": "x", "fields": {}},
+        )
+
+        result = getattr(offline_jira, f"{method}_issues")(
+            iter(["ABC-1", issue, 10003])
+        )
+
+        assert result == response
+        assert requests_mock.last_request.json() == {
+            "issueIdsOrKeys": ["ABC-1", "ABC-2", "10003"]
+        }
+
+    @pytest.mark.parametrize(
+        "method, path", [("archive", "archive"), ("unarchive", "restore")]
+    )
+    def test_archive_issues_on_server_puts_each_issue(
+        self, offline_jira, requests_mock, method, path
+    ):
+        offline_jira._version = (8, 20, 0)
+        base = "https://jira.atlassian.com/rest/api/2/issue"
+        for key in ("ABC-1", "ABC-2", "10003"):
+            requests_mock.put(f"{base}/{key}/{path}", status_code=204)
+        issue = Issue(
+            offline_jira._options,
+            offline_jira._session,
+            raw={"id": "10002", "key": "ABC-2", "self": "x", "fields": {}},
+        )
+
+        result = getattr(offline_jira, f"{method}_issues")(
+            iter(["ABC-1", issue, 10003])
+        )
+
+        assert [r.url for r in requests_mock.request_history] == [
+            f"{base}/ABC-1/{path}",
+            f"{base}/ABC-2/{path}",
+            f"{base}/10003/{path}",
+        ]
+        assert result == {"numberOfIssuesUpdated": 3, "errors": {}}
+
+    @pytest.mark.parametrize(
+        "status, message",
+        [
+            (401, "Unauthorized"),
+            (403, "We couldn't archive an already archived issue."),
+            (404, "Issue Does Not Exist"),
+        ],
+    )
+    def test_archive_issues_on_server_raises_on_first_refusal(
+        self, offline_jira, requests_mock, status, message
+    ):
+        offline_jira._version = (8, 20, 0)
+        base = "https://jira.atlassian.com/rest/api/2/issue"
+        requests_mock.put(f"{base}/ABC-1/archive", status_code=204)
+        requests_mock.put(
+            f"{base}/ABC-2/archive",
+            status_code=status,
+            json={"errorMessages": [message], "errors": {}},
+        )
+        requests_mock.put(f"{base}/ABC-3/archive", status_code=204)
+
+        with pytest.raises(JIRAError) as raised:
+            offline_jira.archive_issues(["ABC-1", "ABC-2", "ABC-3"])
+
+        assert raised.value.status_code == status
+        assert raised.value.url == f"{base}/ABC-2/archive"
+        assert message in raised.value.text
+        assert [r.url for r in requests_mock.request_history] == [
+            f"{base}/ABC-1/archive",
+            f"{base}/ABC-2/archive",
+        ]
+
+    @pytest.mark.parametrize(
+        "method, version, needed",
+        [("archive", (7, 13, 0), "8.0"), ("unarchive", (8, 0, 0), "8.1")],
+    )
+    def test_archive_issues_on_old_server_raises_before_sending(
+        self, offline_jira, requests_mock, method, version, needed
+    ):
+        offline_jira._version = version
+
+        with pytest.raises(NotImplementedError, match=f"needs Jira {needed} or later"):
+            getattr(offline_jira, f"{method}_issues")(["ABC-1"])
+        assert requests_mock.call_count == 0
+
+    def test_find_transitionid_by_name_returns_string_id(self, requests_mock):
+        client = jira.client.JIRA(
+            server="https://jira.example.com", get_server_info=False, validate=False
+        )
+        requests_mock.get(
+            "https://jira.example.com/rest/api/2/issue/ABC-1/transitions",
+            json={"transitions": [{"id": "11", "name": "To Do"}]},
+        )
+
+        assert client.find_transitionid_by_name("ABC-1", "to do") == "11"

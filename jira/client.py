@@ -12,28 +12,37 @@ import calendar
 import copy
 import datetime
 import hashlib
+import inspect
 import json
 import logging as _logging
-import mimetypes
 import os
 import re
 import sys
-import tempfile
+import threading
 import time
+import types
 import urllib
 import warnings
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from functools import cache, wraps
-from io import BufferedReader
+from io import BufferedReader, BytesIO
 from numbers import Number
 from typing import (
     Any,
+    BinaryIO,
     Callable,
     Generic,
     Literal,
+    NamedTuple,
+    ParamSpec,
     SupportsIndex,
     TypeVar,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+    get_type_hints,
     no_type_check,
     overload,
 )
@@ -43,6 +52,7 @@ import requests
 from packaging.version import parse as parse_version
 from requests import Response
 from requests.auth import AuthBase
+from requests.cookies import RequestsCookieJar
 from requests.structures import CaseInsensitiveDict
 from requests.utils import get_netrc_auth
 from requests_toolbelt import MultipartEncoder
@@ -55,6 +65,7 @@ from jira.resources import (
     Attachment,
     Board,
     Comment,
+    CommentProperty,
     Component,
     Customer,
     CustomFieldOption,
@@ -106,8 +117,19 @@ except ImportError:
 LOG = _logging.getLogger("jira")
 LOG.addHandler(_logging.NullHandler())
 
+# Jira Cloud account ids are either a 24 character hex string or a "<prefix>:<uuid>"
+# pair, e.g. "5b10ac8d82e05b22cc7d4ef5" or "712020:c3eb69e6-897e-4578-a9f5-8d42fd5e948d".
+CLOUD_ACCOUNT_ID_RE = re.compile(
+    r"^(?:[0-9a-f]{24}|[0-9a-z]+:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
+    re.IGNORECASE,
+)
 
-def cloud_api(client_method: Callable) -> Callable:
+
+P = ParamSpec("P")
+R = TypeVar("R")
+
+
+def cloud_api(client_method: Callable[P, R]) -> Callable[P, R | None]:
     """A convenience decorator to check if the Jira instance is cloud.
 
     Checks if the client instance is talking to Cloud Jira. If it is, return
@@ -125,9 +147,9 @@ def cloud_api(client_method: Callable) -> Callable:
       NotJIRAInstanceError: In the case that the first argument to this method
        is not a `client.JIRA` instance.
     """
-    wraps(client_method)
 
-    def check_if_cloud(*args, **kwargs):
+    @wraps(client_method)
+    def check_if_cloud(*args: P.args, **kwargs: P.kwargs) -> R | None:
         # The first argument of any class instance is a `self`
         # reference. Avoiding magic numbers here.
         instance = next(arg for arg in args)
@@ -145,12 +167,14 @@ def cloud_api(client_method: Callable) -> Callable:
     return check_if_cloud
 
 
-def experimental_atlassian_api(client_method: Callable) -> Callable:
+def experimental_atlassian_api(
+    client_method: Callable[P, R],
+) -> Callable[P, R | None]:
     """A convenience decorator to inform if a client method is experimental.
 
     Indicates the path covered by the client method is experimental. If the path
     disappears or the method becomes disallowed, this logs an error and returns
-    None. If another kind of exception is raised, this reraises.
+    None. If another kind of exception is raised, this re-raises.
 
     Raises:
       JIRAError: In the case the error is not an HTTP error with a status code.
@@ -160,9 +184,9 @@ def experimental_atlassian_api(client_method: Callable) -> Callable:
     Returns:
       Either the result of the wrapped function or None.
     """
-    wraps(client_method)
 
-    def is_experimental(*args, **kwargs):
+    @wraps(client_method)
+    def is_experimental(*args: P.args, **kwargs: P.kwargs) -> R | None:
         instance = next(arg for arg in args)
         if not isinstance(instance, JIRA):
             raise NotJIRAInstanceError(instance)
@@ -183,27 +207,87 @@ def experimental_atlassian_api(client_method: Callable) -> Callable:
     return is_experimental
 
 
-def translate_resource_args(func: Callable):
-    """Decorator that converts Issue and Project resources to their keys when used as arguments.
+def _resource_classes(annotation: Any) -> tuple[type[Resource], ...]:
+    """Resource subclasses an annotation admits, looking inside unions and Optional."""
+    if get_origin(annotation) in (Union, types.UnionType):
+        return tuple(c for a in get_args(annotation) for c in _resource_classes(a))
+    if (
+        get_origin(annotation) is None
+        and isinstance(annotation, type)
+        and issubclass(annotation, Resource)
+    ):
+        return (annotation,)
+    return ()
+
+
+def _accepted_resource_classes(func: Callable) -> dict[str, tuple[type[Resource], ...]]:
+    try:
+        hints = get_type_hints(func)
+    except Exception:
+        return {}
+    return {name: _resource_classes(hint) for name, hint in hints.items()}
+
+
+def translate_resource_args(func: Callable[P, R]) -> Callable[P, R]:
+    """Decorator that converts Issue and Project arguments to their key, and IssueLinkType to its name.
+
+    An argument, positional or keyword, is passed through unchanged when the
+    annotation of the parameter it binds to accepts its class. Arguments that
+    land in ``**kwargs`` are never converted. If the annotations cannot be
+    resolved, every Issue, Project and IssueLinkType argument is converted.
 
     Args:
         func (Callable): the function to decorate
     """
+    parameters = inspect.signature(func).parameters.values()
+    positional_names = [
+        p.name
+        for p in parameters
+        if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+    ]
+    var_positional_name = next(
+        (p.name for p in parameters if p.kind is p.VAR_POSITIONAL), None
+    )
+    keyword_names = {
+        p.name
+        for p in parameters
+        if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
+    }
+    # Resolved on first call: while the class body runs, names defined later in
+    # the module, JIRA among them, are not bound yet.
+    accepted: dict[str, tuple[type[Resource], ...]] | None = None
+    # The converted arguments no longer match P.
+    call_with_keys: Callable[..., R] = func
+
+    def translate(arg: Any, param: str | None) -> Any:
+        assert accepted is not None
+        if not isinstance(arg, Issue | Project | IssueLinkType):
+            return arg
+        if param is not None and isinstance(arg, accepted.get(param, ())):
+            return arg
+        return arg.name if isinstance(arg, IssueLinkType) else arg.key
 
     @wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        arg_list = []
-        for arg in args:
-            if isinstance(arg, Issue | Project):
-                arg_list.append(arg.key)
-            elif isinstance(arg, IssueLinkType):
-                arg_list.append(arg.name)
-            else:
-                arg_list.append(arg)
-        result = func(*arg_list, **kwargs)
-        return result
+        nonlocal accepted
+        if accepted is None:
+            accepted = _accepted_resource_classes(func)
+        new_args = [
+            translate(
+                arg,
+                positional_names[i]
+                if i < len(positional_names)
+                else var_positional_name,
+            )
+            for i, arg in enumerate(args)
+        ]
+        new_kwargs = {
+            name: translate(value, name) if name in keyword_names else value
+            for name, value in kwargs.items()
+        }
+        return call_with_keys(*new_args, **new_kwargs)
 
-    return wrapper
+    return cast("Callable[P, R]", wrapper)
 
 
 def _field_worker(
@@ -214,13 +298,13 @@ def _field_worker(
     return {"fields": fieldargs}
 
 
-ResourceType = TypeVar("ResourceType", contravariant=True, bound=Resource)
+ResourceType = TypeVar("ResourceType", bound=Resource)
 
 
-class ResultList(list, Generic[ResourceType]):
+class ResultList(list[ResourceType], Generic[ResourceType]):
     def __init__(
         self,
-        iterable: Iterable | None = None,
+        iterable: Iterable[ResourceType] | None = None,
         _startAt: int = 0,
         _maxResults: int = 0,
         _total: int | None = None,
@@ -253,7 +337,7 @@ class ResultList(list, Generic[ResourceType]):
         self.current = self.startAt
         self.nextPageToken = _nextPageToken
 
-    def __next__(self) -> ResourceType:  # type:ignore[misc]
+    def __next__(self) -> ResourceType:
         self.current += 1
         if self.current > self.total:
             raise StopIteration
@@ -264,29 +348,71 @@ class ResultList(list, Generic[ResourceType]):
         return super().__iter__()
 
     # fmt: off
-    # The mypy error we ignore is about returning a contravariant type.
-    # As this class is a List of a generic 'Resource' class
-    # this is the right way to specify that the output is the same as which
-    # the class was initialized with.
     @overload
-    def __getitem__(self, i: SupportsIndex) -> ResourceType: ...  # type:ignore[misc]  # noqa: E704
+    def __getitem__(self, i: SupportsIndex) -> ResourceType: ...  # noqa: E704
     @overload
-    def __getitem__(self, s: slice) -> list[ResourceType]: ...  # type:ignore[misc]  # noqa: E704
-    def __getitem__(self, slice_or_index): # noqa: E301,E261
+    def __getitem__(self, s: slice) -> list[ResourceType]: ...  # noqa: E704
+    def __getitem__(self, slice_or_index: SupportsIndex | slice) -> ResourceType | list[ResourceType]: # noqa: E301,E261
         return list.__getitem__(self, slice_or_index)
     # fmt: on
 
 
+class _OffsetPaging(NamedTuple):
+    """Paging fields of a ``startAt`` response, defaulted the way ``ResultList`` reports them."""
+
+    start_at: int
+    max_results: int
+    total: int | None
+    is_last: bool
+    # The response's own ``maxResults``; None when it sent none.
+    server_page_size: int | None
+
+    @classmethod
+    def of(cls, resource: Any) -> _OffsetPaging:
+        if not isinstance(resource, dict):
+            return cls(
+                start_at=0, max_results=1, total=1, is_last=True, server_page_size=None
+            )
+        total = resource.get("total")
+        return cls(
+            start_at=resource.get("startAt", 0),
+            max_results=resource.get("maxResults", 1),
+            total=int(total) if total is not None else None,
+            # 'isLast' is an optional key added in Jira Agile 6.7.6; the core API omits it.
+            is_last=resource.get("isLast", False),
+            server_page_size=resource.get("maxResults"),
+        )
+
+
+def _page_params(
+    params: dict[str, Any] | None, start_at: int | None, max_results: int | None
+) -> dict[str, Any]:
+    """Build the params for one ``startAt`` request.
+
+    Every request gets a fresh JSON round-tripped copy of ``params``, so nothing
+    holding an earlier request's params (a mock recording calls, say) sees it change.
+    """
+    page_params: dict[str, Any] = json.loads(json.dumps(params)) if params else {}
+    if start_at is not None:
+        page_params["startAt"] = start_at
+    if max_results is not None:
+        page_params["maxResults"] = max_results
+    return page_params
+
+
 class QshGenerator:
-    def __init__(self, context_path):
+    def __init__(self, context_path: str) -> None:
         self.context_path = context_path
 
-    def __call__(self, req):
+    def __call__(self, req: requests.PreparedRequest) -> str:
         qsh = self._generate_qsh(req)
         return hashlib.sha256(qsh.encode("utf-8")).hexdigest()
 
-    def _generate_qsh(self, req):
-        parse_result = urlparse(req.url)
+    def _generate_qsh(self, req: requests.PreparedRequest) -> str:
+        # requests_jwt calls this with a prepared request, so url and method are set.
+        url = cast(str, req.url)
+        method = cast(str, req.method)
+        parse_result = urlparse(url)
 
         path = (
             parse_result.path[len(self.context_path) :]
@@ -302,12 +428,17 @@ class QshGenerator:
         }
         query = "&".join(f"{key}={joined[key]}" for key in sorted(joined.keys()))
 
-        qsh = f"{req.method.upper()}&{path}&{query}"
+        qsh = f"{method.upper()}&{path}&{query}"
         return qsh
 
-    def _sort_and_quote_values(self, values):
+    def _sort_and_quote_values(self, values: list[str]) -> list[str]:
         ordered_values = sorted(values)
         return [quote(value, safe="~") for value in ordered_values]
+
+
+def _can_replay(request: requests.PreparedRequest) -> bool:
+    """Whether the request can be sent again, i.e. its body is not a consumed stream."""
+    return request.body is None or isinstance(request.body, (bytes, str))
 
 
 class JiraCookieAuth(AuthBase):
@@ -329,24 +460,18 @@ class JiraCookieAuth(AuthBase):
         self._session = session
         self._session_api_url = session_api_url  # e.g ."/rest/auth/1/session"
         self.__auth = auth
-        self._retry_counter_401 = 0
-        self._max_allowed_401_retries = 1  # 401 aren't recoverable with retries really
+        # Per thread, because FuturesSession (async_) sends from worker threads.
+        self._local = threading.local()
 
     @property
-    def cookies(self):
+    def cookies(self) -> RequestsCookieJar:
         return self._session.cookies
 
-    def _increment_401_retry_counter(self):
-        self._retry_counter_401 += 1
-
-    def _reset_401_retry_counter(self):
-        self._retry_counter_401 = 0
-
-    def __call__(self, request: requests.PreparedRequest):
+    def __call__(self, request: requests.PreparedRequest) -> requests.PreparedRequest:
         request.register_hook("response", self.handle_401)
         return request
 
-    def init_session(self):
+    def init_session(self) -> None:
         """Initialise the Session object's cookies, so we can use the session cookie.
 
         Raises HTTPError if the post returns an erroring http response
@@ -358,7 +483,9 @@ class JiraCookieAuth(AuthBase):
         )
         r.raise_for_status()
 
-    def handle_401(self, response: requests.Response, **kwargs) -> requests.Response:
+    def handle_401(
+        self, response: requests.Response, **kwargs: Any
+    ) -> requests.Response:
         """Refresh cookies if the session cookie has expired. Then retry the request.
 
         Args:
@@ -368,42 +495,140 @@ class JiraCookieAuth(AuthBase):
             requests.Response
         """
         if (
-            response.status_code == 401
-            and self._retry_counter_401 < self._max_allowed_401_retries
+            response.status_code != 401
+            or getattr(self._local, "retrying", False)
+            or not _can_replay(response.request)
         ):
-            LOG.info("Trying to refresh the cookie auth session...")
-            self._increment_401_retry_counter()
+            return response
+        LOG.info("Trying to refresh the cookie auth session...")
+        # init_session() and the retry both pass back through this hook.
+        self._local.retrying = True
+        try:
             self.init_session()
-            response = self.process_original_request(response.request.copy())
-        self._reset_401_retry_counter()
-        return response
+            return self.process_original_request(response.request.copy(), **kwargs)
+        finally:
+            self._local.retrying = False
 
-    def process_original_request(self, original_request: requests.PreparedRequest):
+    def process_original_request(
+        self, original_request: requests.PreparedRequest, **kwargs: Any
+    ) -> requests.Response:
         self.update_cookies(original_request)
-        return self.send_request(original_request)
+        return self.send_request(original_request, **kwargs)
 
-    def update_cookies(self, original_request: requests.PreparedRequest):
+    def update_cookies(self, original_request: requests.PreparedRequest) -> None:
         # Cookie header needs first to be deleted for the header to be updated using the
         # prepare_cookies method. See request.PrepareRequest.prepare_cookies
         if "Cookie" in original_request.headers:
             del original_request.headers["Cookie"]
         original_request.prepare_cookies(self.cookies)
 
-    def send_request(self, request: requests.PreparedRequest):
-        return self._session.send(request)
+    def send_request(
+        self, request: requests.PreparedRequest, **kwargs: Any
+    ) -> requests.Response:
+        return self._session.send(request, **kwargs)
 
 
 class TokenAuth(AuthBase):
-    """Bearer Token Authentication."""
+    """Bearer Token Authentication.
 
-    def __init__(self, token: str):
-        # setup any auth-related data here
+    Passing the ``session`` that uses this auth enables the single retry in
+    :py:meth:`handle_401`.
+    """
+
+    def __init__(self, token: str, session: requests.Session | None = None):
         self._token = token
+        self._session = session
 
-    def __call__(self, r: requests.PreparedRequest):
-        # modify and return the request
+    def __call__(self, r: requests.PreparedRequest) -> requests.PreparedRequest:
         r.headers["authorization"] = f"Bearer {self._token}"
+        r.register_hook("response", self.handle_401)
         return r
+
+    def handle_401(
+        self, response: requests.Response, **kwargs: Any
+    ) -> requests.Response:
+        """Return the response, or for a 401 see :py:meth:`_handle_jraserver_76340`."""
+        if response.status_code != 401:
+            return response
+        return self._handle_jraserver_76340(response, **kwargs)
+
+    def _handle_jraserver_76340(
+        self, response: requests.Response, **kwargs: Any
+    ) -> requests.Response:
+        """Resend a 401 that carried cookies once, without them.
+
+        Jira Data Center can reject a valid token with 401 when the request also
+        sends a session cookie the server no longer recognizes, with the error
+        "os_authType was 'any' and an invalid cookie was sent". The same token
+        authenticates on its own. The suspected upstream bug is JRASERVER-76340,
+        fixed in 9.12.26, 10.1.2 and 10.2.0:
+        https://jira.atlassian.com/browse/JRASERVER-76340
+
+        Session cookies are cleared from the jar so later requests start a new
+        session. The resend carries no Cookie header at all, so it cannot reach
+        this path again, even if long-lived cookies remain in the jar.
+
+        Requests whose body is a stream are not resent, as it has been consumed.
+        Without a session there is nothing to resend through, so this warns and
+        returns the 401 unchanged.
+        """
+        request = response.request
+        if "Cookie" not in request.headers or not _can_replay(request):
+            return response
+        if self._session is None:
+            warnings.warn(
+                "Token auth got a 401 on a request that sent cookies. Jira Data"
+                " Center can reject a valid token when it no longer recognizes the"
+                " session cookie (suspected JRASERVER-76340). Pass the session to"
+                " TokenAuth to retry such requests once without cookies.",
+                UserWarning,
+                stacklevel=3,
+            )
+            return response
+        LOG.info("Retrying token auth 401 without cookies...")
+        self._session.cookies.clear_session_cookies()
+        retry = request.copy()
+        del retry.headers["Cookie"]
+        return self._session.send(retry, **kwargs)
+
+
+# Avatar formats Jira documents for upload. Cloud lists JPEG, GIF and PNG:
+# https://developer.atlassian.com/cloud/jira/platform/rest/v2/api-group-avatars/#api-rest-api-2-universal-avatar-type-type-owner-entityid-post
+# Data Center adds BMP and WBMP:
+# https://docs.atlassian.com/software/jira/docs/api/REST/9.17.5/#api/2/project-storeTemporaryAvatar
+# WBMP has no magic number, so _is_wbmp checks for it separately.
+_AVATAR_SIGNATURES = (
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"GIF87a", "image/gif"),
+    (b"GIF89a", "image/gif"),
+    (b"BM", "image/bmp"),
+)
+
+
+def _is_wbmp(buff: bytes) -> bool:
+    """Check for a type 0 WBMP: two zero header bytes, then width and height.
+
+    WBMP has no magic number, so the declared dimensions must account for
+    exactly the remaining bytes (one bit per pixel, rows padded to a byte).
+    """
+    if buff[:2] != b"\0\0":
+        return False
+    pos = 2
+    dims = []
+    for _ in range(2):
+        value = 0
+        while True:
+            if pos >= len(buff):
+                return False
+            byte = buff[pos]
+            pos += 1
+            value = (value << 7) | (byte & 0x7F)
+            if not byte & 0x80:
+                break
+        dims.append(value)
+    width, height = dims
+    return width > 0 and height > 0 and len(buff) - pos == (width + 7) // 8 * height
 
 
 class JIRA:
@@ -463,6 +688,9 @@ class JIRA:
     # TODO(ssbarnea): remove these two variables and use the ones defined in resources
     JIRA_BASE_URL = Resource.JIRA_BASE_URL
     AGILE_BASE_URL = AgileResource.AGILE_BASE_URL
+    # The sprint report is only served by the private GreenHopper API, which
+    # ignores the agile_rest_path option.
+    GREENHOPPER_BASE_URL = "{server}/rest/greenhopper/1.0/{path}"
 
     def __init__(
         self,
@@ -472,9 +700,9 @@ class JIRA:
         token_auth: str | None = None,
         oauth: dict[str, Any] | None = None,
         jwt: dict[str, Any] | None = None,
-        kerberos=False,
+        kerberos: bool = False,
         kerberos_options: dict[str, Any] | None = None,
-        validate=False,
+        validate: bool = False,
         get_server_info: bool = True,
         async_: bool = False,
         async_workers: int = 5,
@@ -484,7 +712,8 @@ class JIRA:
         timeout: None | float | tuple[float, float] | tuple[float, None] | None = None,
         auth: tuple[str, str] | None = None,
         default_batch_sizes: dict[type[Resource], int | None] | None = None,
-    ):
+        max_retry_delay: int = 60,
+    ) -> None:
         """Construct a Jira client instance.
 
         Without any arguments, this client will connect anonymously to the Jira instance started by the Atlassian Plugin SDK from one
@@ -558,6 +787,7 @@ class JIRA:
               default batch-size. By default all Resources will be queried in batches of 100. E.g., setting this to
               ``{Issue: 500, Resource: None}`` will make :py:meth:`search_issues` query Issues in batches of 500, while
               every other item type's batch-size will be controlled by the backend. (Default: None)
+            max_retry_delay (int): Sets the maximum delay in seconds allowed between retries. (Default: ``60``)
         """
         # force a copy of the tuple to be used in __del__() because
         # sys.version_info could have already been deleted in __del__()
@@ -594,6 +824,14 @@ class JIRA:
 
         self._options.update(options)
         self._options["headers"].update(headers)
+        if self._options["async"] and self._futures_session_class() is None:
+            warnings.warn(
+                "async option requires requests-futures to be installed. "
+                "falling back to synchronous implementation.\n"
+                "to enable async, install the 'async' extra, e.g. pip install jira[async]",
+                stacklevel=2,
+            )
+            self._options["async"] = False
 
         self._rank = None
 
@@ -606,23 +844,21 @@ class JIRA:
         if len(context_path) > 0:
             self._options["context_path"] = context_path
 
-        self._try_magic()
-
         assert isinstance(self._options["headers"], dict)  # for mypy benefit
 
         # Create Session object and update with config options first
-        self._session = ResilientSession(timeout=timeout)
+        self._session = ResilientSession(
+            timeout=timeout, max_retries=max_retries, max_retry_delay=max_retry_delay
+        )
         # Add the client authentication certificate to the request if configured
         self._add_client_cert_to_session()
         # Add the SSL Cert to the request if configured
-        self._add_ssl_cert_verif_strategy_to_session()
+        self._add_ssl_cert_verify_strategy_to_session()
 
         self._session.headers.update(self._options["headers"])
 
         if "cookies" in self._options:
             self._session.cookies.update(self._options["cookies"])
-
-        self._session.max_retries = max_retries
 
         if proxies:
             self._session.proxies = proxies
@@ -681,7 +917,46 @@ class JIRA:
             self._update_fields_cache()
         return self._fields_cache_value
 
-    def _update_fields_cache(self):
+    def _translate_field_names(self, fields: list[str]) -> dict[str, str]:
+        """Replace JQL field names in ``fields`` with field ids, in place.
+
+        ``*all``, ``*navigable`` and ``-field`` exclusions need no lookup, so a
+        list made only of those skips the ``/field`` request behind the cache.
+
+        Returns:
+            Dict[str, str]: field id to the name the caller asked for, used to
+            add that name as an alias on the returned issues.
+        """
+        untranslate: dict[str, str] = {}
+        if all(field.startswith(("*", "-")) for field in fields):
+            return untranslate
+        # An empty cache requests /field again on every access, so read it once.
+        cache = self._fields_cache
+        for i, field in enumerate(fields):
+            if field in cache:
+                untranslate[cache[field]] = field
+                fields[i] = cache[field]
+        return untranslate
+
+    @staticmethod
+    def _add_field_aliases(
+        issues: Iterable[Issue], untranslate: dict[str, str]
+    ) -> None:
+        """Copy each translated field in ``raw["fields"]`` to the name the caller asked for.
+
+        Args:
+            issues (Iterable[Issue]): issues returned for the translated fields
+            untranslate (Dict[str, str]): field id to name, from :py:meth:`_translate_field_names`
+        """
+        for issue in issues:
+            if not issue.raw:
+                continue
+            raw_fields = issue.raw.get("fields", {})
+            for field_id, name in untranslate.items():
+                if field_id in raw_fields:
+                    raw_fields[name] = raw_fields[field_id]
+
+    def _update_fields_cache(self) -> None:
         """Update the cache used for `self._fields_cache`."""
         self._fields_cache_value = {}
         for f in self.fields():
@@ -703,7 +978,7 @@ class JIRA:
         """Return whether we are on a Cloud based Jira instance."""
         return self.deploymentType in ("Cloud",)
 
-    def _create_cookie_auth(self, auth: tuple[str, str]):
+    def _create_cookie_auth(self, auth: tuple[str, str]) -> None:
         warnings.warn(
             "Use OAuth or Token based authentication "
             + "instead of Cookie based Authentication.",
@@ -715,7 +990,7 @@ class JIRA:
             auth=auth,
         )
 
-    def _check_update_(self):
+    def _check_update_(self) -> None:
         """Check if the current version of the library is outdated."""
         try:
             data = requests.get(
@@ -732,11 +1007,11 @@ class JIRA:
         except Exception as e:
             self.log.warning(e)
 
-    def __del__(self):
+    def __del__(self) -> None:
         """Destructor for JIRA instance."""
         self.close()
 
-    def close(self):
+    def close(self) -> None:
         session = getattr(self, "_session", None)
         if session is not None:
             try:
@@ -747,9 +1022,9 @@ class JIRA:
                 # see warning section in https://docs.python.org/2/reference/datamodel.html#object.__del__
                 pass
             # TODO: https://github.com/pycontribs/jira/issues/1881
-            self._session = None  # type: ignore[arg-type,assignment]
+            self._session = None  # type: ignore[assignment]
 
-    def _check_for_html_error(self, content: str):
+    def _check_for_html_error(self, content: str) -> bool:
         # Jira has the bad habit of returning errors in pages with 200 and embedding the
         # error in a huge webpage.
         if "<!-- SecurityTokenMissing -->" in content:
@@ -757,7 +1032,7 @@ class JIRA:
             raise JIRAError(f"SecurityTokenMissing: {content}")
         return True
 
-    def _get_sprint_field_id(self):
+    def _get_sprint_field_id(self) -> int:
         sprint_field_name = "Sprint"
         sprint_field_id = [
             f["schema"]["customId"]
@@ -792,125 +1067,180 @@ class JIRA:
         Returns:
             ResultList
         """
-        async_workers = None
-        async_class = None
-        if self._options["async"]:
-            try:
-                from requests_futures.sessions import FuturesSession
 
-                async_class = FuturesSession
-            except ImportError:
-                pass
-            async_workers = self._options.get("async_workers")
+        def fetch(start_at: int | None, max_results: int | None) -> Any:
+            return self._get_json(
+                request_path,
+                params=_page_params(params, start_at, max_results),
+                base=base,
+                use_post=use_post,
+            )
 
-        def json_params() -> dict[str, Any]:
-            # passing through json.dumps and json.loads ensures json
-            return json.loads(json.dumps(params.copy())) if params else {}
+        def items_in(resource: Any) -> list[ResourceType]:
+            return self._get_items_from_page(item_type, items_key, resource)
 
-        page_params = json_params()
+        batch_size = None if maxResults else self._get_batch_size(item_type)
+        resource = fetch(startAt or None, maxResults or batch_size or None)
+        items = items_in(resource)
+        first = _OffsetPaging.of(resource)
+        first_start = startAt or first.start_at or 0
 
-        if startAt:
-            page_params["startAt"] = startAt
         if maxResults:
-            page_params["maxResults"] = maxResults
-        elif batch_size := self._get_batch_size(item_type):
-            page_params["maxResults"] = batch_size
+            is_last = self._fetch_pages_up_to(
+                fetch,
+                items_in,
+                items,
+                start=first_start + len(items),
+                max_results=maxResults,
+                page_size=first.server_page_size,
+                total=first.total,
+                is_last=first.is_last,
+            )
+            return ResultList(
+                items, first.start_at, first.max_results, first.total, is_last
+            )
 
-        resource = self._get_json(
-            request_path, params=page_params, base=base, use_post=use_post
+        page_size = first.max_results or len(items)
+        if batch_size is not None and page_size < batch_size:
+            self.log.warning(
+                "'batch_size' set to %s, but only received %s items in batch. Falling back to %s.",
+                batch_size,
+                page_size,
+                page_size,
+            )
+        is_last = first.is_last
+        if not is_last:
+            futures_session_cls = self._futures_session_class()
+            if futures_session_cls is None or first.total is None:
+                is_last = self._fetch_remaining_pages(
+                    fetch,
+                    items_in,
+                    items,
+                    first_start + page_size,
+                    page_size,
+                    first.total,
+                )
+            elif len(items) < first.total:
+                items.extend(
+                    self._fetch_pages_async(
+                        futures_session_cls,
+                        items_in,
+                        request_path,
+                        params,
+                        base,
+                        use_post,
+                        range(first_start + page_size, first.total, page_size),
+                        page_size,
+                    )
+                )
+        return ResultList(
+            items, first.start_at, first.max_results, first.total, is_last
         )
 
-        next_items_page = self._get_items_from_page(item_type, items_key, resource)
-        items = next_items_page
+    def _fetch_remaining_pages(
+        self,
+        fetch: Callable[[int, int], Any],
+        items_in: Callable[[Any], list[ResourceType]],
+        items: list[ResourceType],
+        start: int,
+        page_size: int,
+        total: int | None,
+    ) -> bool:
+        """Extend ``items`` with the pages after the first, ``page_size`` at a time.
 
-        if True:  # isinstance(resource, dict):
-            if isinstance(resource, dict):
-                total = resource.get("total")
-                total = int(total) if total is not None else total
-                # 'isLast' is the optional key added to responses in Jira Agile 6.7.6.
-                # So far not used in basic Jira API.
-                is_last = resource.get("isLast", False)
-                start_at_from_response = resource.get("startAt", 0)
-                max_results_from_response = resource.get("maxResults", 1)
-            else:
-                # if is a list
-                total = 1
-                is_last = True
-                start_at_from_response = 0
-                max_results_from_response = 1
+        Stops on a short page, on an empty response, on ``isLast``, or once
+        ``start`` reaches ``total``. Returns the last page's ``isLast``.
+        """
+        page_len = len(items)
+        is_last = False
+        while (
+            not is_last and page_len == page_size and (total is None or start < total)
+        ):
+            resource = fetch(start, page_size)
+            if not resource:
+                break
+            page = items_in(resource)
+            items.extend(page)
+            page_len = len(page)
+            start += page_size
+            is_last = resource.get("isLast", False)
+        return is_last
 
-            # If maxResults evaluates as False, get all items in batches
-            if not maxResults:
-                page_size = max_results_from_response or len(items)
-                if batch_size is not None and page_size < batch_size:
-                    self.log.warning(
-                        "'batch_size' set to %s, but only received %s items in batch. Falling back to %s.",
-                        batch_size,
-                        page_size,
-                        page_size,
-                    )
-                page_start = (startAt or start_at_from_response or 0) + page_size
-                if (
-                    async_class is not None
-                    and not is_last
-                    and (total is not None and len(items) < total)
-                ):
-                    async_fetches = []
-                    future_session = async_class(
-                        session=self._session, max_workers=async_workers
-                    )
-                    for start_index in range(page_start, total, page_size):
-                        page_params = json_params()
-                        page_params["startAt"] = start_index
-                        page_params["maxResults"] = page_size
-                        url = self._get_url(request_path)
-                        r = (
-                            future_session.post(url, data=json.dumps(page_params))
-                            if use_post
-                            else future_session.get(url, params=page_params)
-                        )
-                        async_fetches.append(r)
-                    for future in async_fetches:
-                        response = future.result()
-                        resource = json_loads(response)
-                        if resource:
-                            next_items_page = self._get_items_from_page(
-                                item_type, items_key, resource
-                            )
-                            items.extend(next_items_page)
-                while (
-                    async_class is None
-                    and not is_last
-                    and (total is None or page_start < total)
-                    and len(next_items_page) == page_size
-                ):
-                    page_params = (
-                        json_params()
-                    )  # Hack necessary for mock-calls to not change
-                    page_params["startAt"] = page_start
-                    page_params["maxResults"] = page_size
+    def _fetch_pages_up_to(
+        self,
+        fetch: Callable[[int, int], Any],
+        items_in: Callable[[Any], list[ResourceType]],
+        items: list[ResourceType],
+        *,
+        start: int,
+        max_results: int,
+        page_size: int | None,
+        total: int | None,
+        is_last: bool,
+    ) -> bool:
+        """Extend ``items`` to ``max_results`` items and return the last page's ``isLast``.
 
-                    resource = self._get_json(
-                        request_path, params=page_params, base=base, use_post=use_post
-                    )
-                    if resource:
-                        next_items_page = self._get_items_from_page(
-                            item_type, items_key, resource
-                        )
-                        items.extend(next_items_page)
-                        page_start += page_size
-                    else:
-                        # if resource is an empty dictionary we assume no-results
-                        break
+        The server may cap the page size below the requested ``maxResults`` (Jira
+        Cloud caps searches at 100 items per request), so this keeps asking for
+        pages no bigger than the one the server answered with until it has enough
+        items, the server runs out, or a page comes back short.
+        """
+        page_len = len(items)
+        while page_size and not is_last and page_len == page_size:
+            remaining = max_results - len(items)
+            if remaining <= 0 or (total is not None and start >= total):
+                break
+            resource = fetch(start, min(page_size, remaining))
+            if not resource:
+                break
+            page = items_in(resource)
+            items.extend(page)
+            page_len = len(page)
+            start += page_len
+            is_last = resource.get("isLast", False)
+        del items[max_results:]
+        return is_last
 
-            return ResultList(
-                items, start_at_from_response, max_results_from_response, total, is_last
+    def _futures_session_class(self) -> type[Any] | None:
+        """Return ``FuturesSession`` when async is on and ``requests_futures`` is installed."""
+        if not self._options["async"]:
+            return None
+        try:
+            from requests_futures.sessions import FuturesSession
+        except ImportError:
+            return None
+        return FuturesSession
+
+    def _fetch_pages_async(
+        self,
+        futures_session_cls: type[Any],
+        items_in: Callable[[Any], list[ResourceType]],
+        request_path: str,
+        params: dict[str, Any] | None,
+        base: str,
+        use_post: bool,
+        starts: range,
+        page_size: int,
+    ) -> list[ResourceType]:
+        """Request the pages at ``starts`` concurrently and return their items in order."""
+        session = futures_session_cls(
+            session=self._session, max_workers=self._options.get("async_workers")
+        )
+        url = self._get_url(request_path, base=base)
+        futures = []
+        for start in starts:
+            page_params = _page_params(params, start, page_size)
+            futures.append(
+                session.post(url, data=json.dumps(page_params))
+                if use_post
+                else session.get(url, params=page_params)
             )
-        else:  # TODO: unreachable
-            # it seems that search_users can return a list() containing a single user!
-            return ResultList(
-                [item_type(self._options, self._session, resource)], 0, 1, 1, True
-            )
+        items: list[ResourceType] = []
+        for future in futures:
+            resource = json_loads(future.result())
+            if resource:
+                items.extend(items_in(resource))
+        return items
 
     @cloud_api
     def _fetch_pages_searchToken(
@@ -918,7 +1248,7 @@ class JIRA:
         item_type: type[ResourceType],
         items_key: str | None,
         request_path: str,
-        maxResults: int = 50,
+        maxResults: int | Literal[False] = 50,
         params: dict[str, Any] | None = None,
         base: str = JIRA_BASE_URL,
         use_post: bool = False,
@@ -929,40 +1259,45 @@ class JIRA:
             item_type (Type[Resource]): Type of single item. Returns a `ResultList` of such items.
             items_key (Optional[str]): Path to the items in JSON returned from the server.
             request_path (str): Path in the request URL.
-            maxResults (int): Maximum number of items to return per page. (Default: 50)
+            maxResults (int): Maximum number of items to return. If maxResults evaluates as False, it will try to get all items in batches. (Default: 50)
             params (Dict[str, Any]): Parameters to be sent with the request.
             base (str): Base URL for the requests.
             use_post (bool): Whether to use POST instead of GET.
 
         Returns:
-            ResultList: List of fetched items.
+            Optional[ResultList]: List of fetched items, ``None`` off Jira Cloud.
         """
-        DEFAULT_BATCH = 100  # Max batch size per request
-        fetch_all = maxResults in (0, False)  # If False/0, fetch everything
-
-        page_params = (params or {}).copy()  # Ensure params isn't modified
-        page_params["maxResults"] = DEFAULT_BATCH if fetch_all else maxResults
-
-        # Use caller-provided nextPageToken if present
-        nextPageToken: str | None = page_params.get("nextPageToken")
+        query = dict(params or {})
+        token: str | None = query.pop("nextPageToken", None)
+        page_size = maxResults or self._get_batch_size(item_type)
         items: list[ResourceType] = []
 
         while True:
-            # Ensure nextPageToken is set in params if it exists
-            if nextPageToken:
-                page_params["nextPageToken"] = nextPageToken
-            else:
-                page_params.pop("nextPageToken", None)
-
+            page_params = dict(query)
+            if page_size is not None:
+                page_params["maxResults"] = page_size
+            if token:
+                page_params["nextPageToken"] = token
             response = self._get_json(
                 request_path, params=page_params, base=base, use_post=use_post
             )
-            items.extend(self._get_items_from_page(item_type, items_key, response))
-            nextPageToken = response.get("nextPageToken")
-            if not fetch_all or not nextPageToken:
+            page = self._get_items_from_page(item_type, items_key, response)
+            items.extend(page)
+            token = response.get("nextPageToken")
+            if not token or not page:
                 break
+            if maxResults:
+                remaining = maxResults - len(items)
+                if remaining <= 0:
+                    break
+                # The server may cap the page size below the requested maxResults
+                # (Jira Cloud caps ``search/jql`` at 100 items per request), so ask
+                # for no more than the page size it answered with.
+                page_size = min(remaining, len(page))
 
-        return ResultList(items, _nextPageToken=nextPageToken)
+        if maxResults:
+            del items[maxResults:]
+        return ResultList(items, _nextPageToken=token)
 
     def _get_items_from_page(
         self,
@@ -1007,7 +1342,7 @@ class JIRA:
     # Universal resource loading
 
     def find(
-        self, resource_format: str, ids: tuple[str, str] | int | str = ""
+        self, resource_format: str, ids: tuple[str | int, ...] | int | str = ""
     ) -> Resource:
         """Find Resource object for any addressable resource on the server.
 
@@ -1021,7 +1356,7 @@ class JIRA:
 
         Args:
             resource_format (str): the subpath to the resource string
-            ids (Optional[Tuple]): values to substitute in the ``resource_format`` string
+            ids (tuple[str | int, ...] | int | str): values to substitute in the ``resource_format`` string
         Returns:
             Resource
         """
@@ -1047,7 +1382,7 @@ class JIRA:
     # non-resource
     def application_properties(
         self, key: str | None = None
-    ) -> dict[str, str] | list[dict[str, str]]:
+    ) -> dict[str, Any] | list[dict[str, Any]]:
         """Return the mutable server application properties.
 
         Args:
@@ -1060,7 +1395,7 @@ class JIRA:
             params["key"] = key
         return self._get_json("application-properties", params=params)
 
-    def set_application_property(self, key: str, value: str):
+    def set_application_property(self, key: str, value: str) -> Response:
         """Set the application property.
 
         Args:
@@ -1095,11 +1430,11 @@ class JIRA:
         return self._applicationlinks
 
     # Attachments
-    def attachment(self, id: str) -> Attachment:
+    def attachment(self, id: str | int) -> Attachment:
         """Get an attachment Resource from the server for the specified ID.
 
         Args:
-            id (str): The Attachment ID
+            id (str | int): The Attachment ID
 
         Returns:
             Attachment
@@ -1107,19 +1442,19 @@ class JIRA:
         return self._find_for_resource(Attachment, id)
 
     # non-resource
-    def attachment_meta(self) -> dict[str, int]:
+    def attachment_meta(self) -> dict[str, bool | int]:
         """Get the attachment metadata.
 
         Return:
-            Dict[str, int]
+            Dict[str, bool | int]: ``enabled`` (bool) and ``uploadLimit`` (int)
         """
         return self._get_json("attachment/meta")
 
     @translate_resource_args
     def add_attachment(
         self,
-        issue: str | int,
-        attachment: str | BufferedReader,
+        issue: str | int | Issue,
+        attachment: str | bytes | BinaryIO,
         filename: str | None = None,
     ) -> Attachment:
         """Attach an attachment to an issue and returns a Resource for it.
@@ -1128,17 +1463,27 @@ class JIRA:
         The user is still responsible for tidying up (e.g., closing the file, killing the socket, etc.)
 
         Args:
-            issue (Union[str, int]): the issue to attach the attachment to
-            attachment (Union[str,BufferedReader]): file-like object to attach to the issue, also works if it is a string with the filename.
+            issue (str | int | Issue): the issue to attach the attachment to
+            attachment (str | bytes | BinaryIO): binary file-like object (e.g. ``open(path, "rb")`` or ``BytesIO``)
+              to attach to the issue, also works if it is a string with the filename or the raw ``bytes`` of the file.
             filename (str): optional name for the attached file. If omitted, the file object's ``name`` attribute is used.
-              If you acquired the file-like object by any other method than ``open()``, make sure that a name is specified in one way or the other.
+              If you acquired the file-like object by any other method than ``open()``, or pass ``bytes``, make sure that a name is specified.
+
+        Raises:
+            ValueError: if no ``filename`` is given and the attachment is ``bytes`` or a stream without a ``name``.
 
         Returns:
             Attachment
         """
         close_attachment = False
+        attachment_io: BinaryIO
         if isinstance(attachment, str):
-            attachment_io = open(attachment, "rb")  # type: ignore
+            attachment_io = open(attachment, "rb")
+            close_attachment = True
+        elif isinstance(attachment, bytes):
+            if not filename:
+                raise ValueError("filename is required when attachment is bytes")
+            attachment_io = BytesIO(attachment)
             close_attachment = True
         else:
             attachment_io = attachment
@@ -1148,8 +1493,13 @@ class JIRA:
                 )
 
         fname = filename
-        if not fname and isinstance(attachment_io, BufferedReader):
-            fname = os.path.basename(attachment_io.name)
+        stream_name = getattr(attachment_io, "name", None)
+        if not fname and isinstance(stream_name, str):
+            fname = os.path.basename(stream_name)
+        if not fname:
+            raise ValueError(
+                "filename is required when attachment is a stream without a name"
+            )
 
         def generate_multipartencoded_request_args() -> tuple[
             MultipartEncoder, CaseInsensitiveDict
@@ -1202,11 +1552,11 @@ class JIRA:
             )
         return jira_attachment
 
-    def delete_attachment(self, id: str) -> Response:
+    def delete_attachment(self, id: str | int) -> Response:
         """Delete attachment by id.
 
         Args:
-            id (str): ID of the attachment to delete
+            id (str | int): ID of the attachment to delete
 
         Returns:
             Response
@@ -1216,11 +1566,11 @@ class JIRA:
 
     # Components
 
-    def component(self, id: str):
+    def component(self, id: str | int) -> Component:
         """Get a component Resource from the server.
 
         Args:
-            id (str): ID of the component to get
+            id (str | int): ID of the component to get
         """
         return self._find_for_resource(Component, id)
 
@@ -1228,17 +1578,17 @@ class JIRA:
     def create_component(
         self,
         name: str,
-        project: str,
-        description=None,
-        leadUserName=None,
-        assigneeType=None,
-        isAssigneeTypeValid=False,
+        project: str | Project,
+        description: str | None = None,
+        leadUserName: str | None = None,
+        assigneeType: str | None = None,
+        isAssigneeTypeValid: bool = False,
     ) -> Component:
         """Create a component inside a project and return a Resource for it.
 
         Args:
             name (str): name of the component
-            project (str): key of the project to create the component in
+            project (str | Project): key of the project to create the component in
             description (str): a description of the component
             leadUserName (Optional[str]): the username of the user responsible for this component
             assigneeType (Optional[str]): see the ComponentBean.AssigneeType class for valid values
@@ -1249,7 +1599,7 @@ class JIRA:
         """
         data = {
             "name": name,
-            "project": project,
+            "project": project.key if isinstance(project, Project) else project,
             "isAssigneeTypeValid": isAssigneeTypeValid,
         }
         if description is not None:
@@ -1265,22 +1615,22 @@ class JIRA:
         component = Component(self._options, self._session, raw=json_loads(r))
         return component
 
-    def component_count_related_issues(self, id: str):
+    def component_count_related_issues(self, id: str | int) -> int:
         """Get the count of related issues for a component.
 
         Args:
-            id (str): ID of the component to use
+            id (str | int): ID of the component to use
         """
         data: dict[str, Any] = self._get_json(
             "component/" + str(id) + "/relatedIssueCounts"
         )
         return data["issueCount"]
 
-    def delete_component(self, id: str) -> Response:
+    def delete_component(self, id: str | int) -> Response:
         """Delete component by id.
 
         Args:
-            id (str): ID of the component to use
+            id (str | int): ID of the component to use
 
         Returns:
             Response
@@ -1290,11 +1640,11 @@ class JIRA:
 
     # Custom field options
 
-    def custom_field_option(self, id: str) -> CustomFieldOption:
+    def custom_field_option(self, id: str | int) -> CustomFieldOption:
         """Get a custom field option Resource from the server.
 
         Args:
-            id (str): ID of the custom field to use
+            id (str | int): ID of the custom field to use
 
         Returns:
             CustomFieldOption
@@ -1304,7 +1654,7 @@ class JIRA:
     # Dashboards
 
     def dashboards(
-        self, filter=None, startAt=0, maxResults=20
+        self, filter: str | None = None, startAt: int = 0, maxResults: int = 20
     ) -> ResultList[Dashboard]:
         """Return a ResultList of Dashboard resources and a ``total`` count.
 
@@ -1361,7 +1711,7 @@ class JIRA:
                 though can be an empty list.
 
         Returns:
-            Dashboard
+            Optional[Dashboard]: ``None`` off Jira Cloud or when Atlassian has removed the experimental endpoint.
         """
         data: dict[str, Any] = remove_empty_attributes(
             {
@@ -1399,7 +1749,7 @@ class JIRA:
             though can be an empty list.
 
         Returns:
-          Dashboard
+          Optional[Dashboard]: ``None`` off Jira Cloud or when Atlassian has removed the experimental endpoint.
         """
         data: dict[str, Any] = remove_empty_attributes(
             {
@@ -1428,7 +1778,7 @@ class JIRA:
           minutes (int): The frequency of the dashboard automatic refresh in minutes.
 
         Returns:
-          Response
+          Optional[Response]: ``None`` off Jira Cloud or when Atlassian has removed the experimental endpoint.
         """
         # The payload expects milliseconds, we are doing a conversion
         # here as a convenience. Additionally, if the value is `0` then we are setting
@@ -1509,7 +1859,7 @@ class JIRA:
           dashboard_id (str): the ``dashboard_id`` of the dashboard to get gadgets for
 
         Returns:
-          list[DashboardGadget]
+          Optional[list[DashboardGadget]]: ``None`` off Jira Cloud or when Atlassian has removed the experimental endpoint.
         """
         gadgets: list[DashboardGadget] = []
         gadgets = self._fetch_pages(
@@ -1533,7 +1883,7 @@ class JIRA:
         """Return a ResultList of available DashboardGadget resources and a ``total`` count.
 
         Returns:
-            ResultList[DashboardGadget]
+            Optional[ResultList[DashboardGadget]]: ``None`` off Jira Cloud or when Atlassian has removed the experimental endpoint.
         """
         return self._fetch_pages(DashboardGadget, "gadgets", "dashboard/gadgets")
 
@@ -1567,7 +1917,7 @@ class JIRA:
               with `module_key`.
 
         Returns:
-          DashboardGadget
+          Optional[DashboardGadget]: ``None`` off Jira Cloud or when Atlassian has removed the experimental endpoint.
         """
         data = remove_empty_attributes(
             {
@@ -1598,11 +1948,11 @@ class JIRA:
 
     # Filters
 
-    def filter(self, id: str) -> Filter:
+    def filter(self, id: int | str) -> Filter:
         """Get a filter Resource from the server.
 
         Args:
-            id (str): ID of the filter to get.
+            id (int | str): ID of the filter to get.
 
         Returns:
             Filter
@@ -1610,7 +1960,7 @@ class JIRA:
         return self._find_for_resource(Filter, id)
 
     def favourite_filters(self) -> list[Filter]:
-        """Get a list of filter Resources which are the favourites of the currently authenticated user.
+        """Get a list of filter Resources which are the favorites of the currently authenticated user.
 
         Returns:
             List[Filter]
@@ -1628,6 +1978,7 @@ class JIRA:
         description: str | None = None,
         jql: str | None = None,
         favourite: bool | None = None,
+        share_permissions: list[dict[str, Any]] | dict[str, Any] | None = None,
     ) -> Filter:
         """Create a new filter and return a filter Resource for it.
 
@@ -1636,6 +1987,10 @@ class JIRA:
             description (str): Useful human-readable description of the new filter
             jql (str): query string that defines the filter
             favourite (Optional[bool]): True adds this filter to the current user's favorites (Default: ``None``)
+            share_permissions (list[dict[str, Any]] | dict[str, Any] | None): Share permissions to add to
+              the new filter, in the format :py:meth:`add_filter_share_permission` takes. (Default: ``None``)
+              Jira creates the filter first and then adds each permission with its own request,
+              so if one of those requests fails the filter stays, with only the permissions added before it.
 
         Returns:
             Filter
@@ -1649,20 +2004,29 @@ class JIRA:
             data["jql"] = jql
         if favourite is not None:
             data["favourite"] = favourite
+        if share_permissions:
+            # Checked before the filter exists, so an old server is not left with
+            # a filter that has none of the permissions asked for.
+            self._check_filter_share_permission()
         url = self._get_url("filter")
         r = self._session.post(url, data=json.dumps(data))
 
         raw_filter_json: dict[str, Any] = json_loads(r)
+
+        if share_permissions:
+            self.add_filter_share_permission(raw_filter_json["id"], share_permissions)
+            return self.filter(raw_filter_json["id"])
+
         return Filter(self._options, self._session, raw=raw_filter_json)
 
     def update_filter(
         self,
-        filter_id,
+        filter_id: int | str,
         name: str | None = None,
         description: str | None = None,
         jql: str | None = None,
         favourite: bool | None = None,
-    ):
+    ) -> Filter:
         """Update a filter and return a filter Resource for it.
 
         Args:
@@ -1688,6 +2052,50 @@ class JIRA:
 
         raw_filter_json = json.loads(r.text)
         return Filter(self._options, self._session, raw=raw_filter_json)
+
+    def _check_filter_share_permission(self) -> None:
+        # First in the 7.1.0 reference, absent from 7.0.10:
+        # https://docs.atlassian.com/software/jira/docs/api/REST/7.1.0/#api/2/filter-addSharePermission
+        if not self._is_cloud and self._version < (7, 1, 0):
+            raise NotImplementedError(
+                "POST filter/{id}/permission needs Jira 7.1 or later,"
+                f" this server is {'.'.join(map(str, self._version))}."
+            )
+
+    def add_filter_share_permission(
+        self,
+        filter_id: int | str,
+        permission_fields: list[dict[str, Any]] | dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Add share permissions to a given filter.
+
+        Adding a global permission removes all previous permissions from the filter.
+        Server and Data Center need Jira 7.1 or later.
+
+        Args:
+            filter_id (int | str): the ID of the filter to add permissions for.
+            permission_fields (list[dict[str, Any]] | dict[str, Any]): one share permission, or a list of them,
+              e.g. ``{"type": "group", "groupname": "jira-users"}``. Jira takes one permission per request,
+              so a list is sent as one request each.
+
+        Returns:
+            list[dict[str, Any]]: every share permission on the filter after the last one was added.
+            Jira Cloud and Server 8.20 answer with that list; a single permission object is wrapped in a list.
+        """
+        self._check_filter_share_permission()
+        if isinstance(permission_fields, dict):
+            permission_fields = [permission_fields]
+
+        url = self._get_latest_url(f"filter/{filter_id}/permission")
+        current: list[dict[str, Any]] = []
+        for permission in permission_fields:
+            # Both document the response as every share permission on the filter:
+            # https://docs.atlassian.com/software/jira/docs/api/REST/8.20.30/#api/2/filter-addSharePermission
+            # https://developer.atlassian.com/cloud/jira/platform/rest/v2/api-group-filter-sharing/#api-rest-api-2-filter-id-permission-post
+            r = self._session.post(url, data=json.dumps(permission))
+            result = json_loads(r)
+            current = result if isinstance(result, list) else [result]
+        return current
 
     # Groups
 
@@ -1745,27 +2153,39 @@ class JIRA:
         """
         if self._version < (6, 0, 0):
             raise NotImplementedError(
-                "Group members is not implemented in Jira before version 6.0, upgrade the instance, if possible."
+                "Group members is not implemented in Jira before version 6.0,"
+                " upgrade the instance, if possible."
             )
 
-        params = {"groupname": group, "expand": "users"}
-        r = self._get_json("group", params=params)
-        size = r["users"]["size"]
-        end_index = r["users"]["end-index"]
-
-        while end_index < size - 1:
-            params = {
-                "groupname": group,
-                "expand": f"users[{end_index + 1}:{end_index + 50}]",
-            }
-            r2 = self._get_json("group", params=params)
-            for user in r2["users"]["items"]:
-                r["users"]["items"].append(user)
-            end_index = r2["users"]["end-index"]
+        elif self._version < (10, 0, 0):
+            params = {"groupname": group, "expand": "users"}
+            r = self._get_json("group", params=params)
             size = r["users"]["size"]
+            end_index = r["users"]["end-index"]
+
+            while end_index < size - 1:
+                params = {
+                    "groupname": group,
+                    "expand": f"users[{end_index + 1}:{end_index + 50}]",
+                }
+                r2 = self._get_json("group", params=params)
+                for user in r2["users"]["items"]:
+                    r["users"]["items"].append(user)
+                end_index = r2["users"]["end-index"]
+                size = r["users"]["size"]
+            users = r["users"]["items"]
+        else:
+            users = []
+            member_params: dict[str, Any] = {"groupname": group}
+            while True:
+                r = self._get_json("group/member", params=member_params)
+                users.extend(r["values"])
+                if r.get("isLast", True) or not r["values"]:
+                    break
+                member_params["startAt"] = r["startAt"] + len(r["values"])
 
         result = {}
-        for user in r["users"]["items"]:
+        for user in users:
             # 'id' is likely available only in older JIRA Server,
             # it's not available on newer JIRA Server.
             # 'name' is not available in JIRA Cloud.
@@ -1832,16 +2252,18 @@ class JIRA:
 
     def issue(
         self,
-        id: Issue | str,
-        fields: str | None = None,
+        id: Issue | str | int,
+        fields: str | list[str] | None = None,
         expand: str | None = None,
         properties: str | None = None,
     ) -> Issue:
         """Get an issue Resource from the server.
 
         Args:
-            id (Union[Issue, str]): ID or key of the issue to get
-            fields (Optional[str]): comma-separated string of issue fields to include in the results
+            id (Issue | str | int): ID or key of the issue to get
+            fields (Optional[Union[str, List[str]]]): comma-separated string or list of issue fields to include in the results.
+              JQL field names are sent as their field ids, and the returned ``raw["fields"]``
+              also holds each value under the name that was asked for.
             expand (Optional[str]): extra information to fetch inside each resource
             properties (Optional[str]): extra properties to fetch inside each result
 
@@ -1855,20 +2277,26 @@ class JIRA:
         issue = Issue(self._options, self._session)
 
         params = {}
+        untranslate: dict[str, str] = {}
         if fields is not None:
-            params["fields"] = fields
+            if isinstance(fields, str):
+                fields = fields.split(",")
+            field_list = [field.strip() for field in fields if field.strip()]
+            untranslate = self._translate_field_names(field_list)
+            params["fields"] = ",".join(field_list)
         if expand is not None:
             params["expand"] = expand
         if properties is not None:
             params["properties"] = properties
         issue.find(id, params=params)
+        self._add_field_aliases([issue], untranslate)
         return issue
 
     def create_issue(
         self,
         fields: dict[str, Any] | None = None,
         prefetch: bool = True,
-        **fieldargs,
+        **fieldargs: Any,
     ) -> Issue:
         """Create a new issue and return an issue Resource for it.
 
@@ -1998,7 +2426,7 @@ class JIRA:
                 )
         return issue_list
 
-    def supports_service_desk(self):
+    def supports_service_desk(self) -> bool:
         """Returns if the Jira instance supports service desk.
 
         Returns:
@@ -2067,7 +2495,7 @@ class JIRA:
         self,
         fields: dict[str, Any] | None = None,
         prefetch: bool = True,
-        **fieldargs,
+        **fieldargs: Any,
     ) -> Issue:
         """Create a new customer request and return an issue Resource for it.
 
@@ -2127,10 +2555,10 @@ class JIRA:
         Returns:
             None
         """
-        if self._is_cloud or self._version < (8, 4, 0):
+        if not self._is_cloud and self._version < (8, 4, 0):
             raise JIRAError(
-                f"Unsupported JIRA deployment type: {self.deploymentType} or version: {self._version}. "
-                "Use 'createmeta' instead."
+                f"Unsupported JIRA Server version: {self._version}. "
+                "Requires Server/DC 8.4+. Use 'createmeta' instead."
             )
 
     def createmeta_issuetypes(
@@ -2144,7 +2572,7 @@ class JIRA:
         .. deprecated:: 3.6.0
             Use :func:`project_issue_types` instead.
 
-        This API was introduced in JIRA Server / DC 8.4 as a replacement for the more general purpose API 'createmeta'.
+        Available on Jira Cloud and on Jira Server / DC 8.4+, where it replaced the more general purpose API 'createmeta'.
         For details see: https://confluence.atlassian.com/jiracore/createmeta-rest-endpoint-to-be-removed-975040986.html
 
         Args:
@@ -2177,14 +2605,14 @@ class JIRA:
         projectIdOrKey: str | int,
         issueTypeId: str | int,
         startAt: int = 0,
-        maxResults: int = 50,
+        maxResults: int | Literal[False] = 50,
     ) -> dict[str, Any]:
         """Get the field metadata for a given project and issue type, required to create issues.
 
         .. deprecated:: 3.6.0
             Use :func:`project_issue_fields` instead.
 
-        This API was introduced in JIRA Server / DC 8.4 as a replacement for the more general purpose API 'createmeta'.
+        Available on Jira Cloud and on Jira Server / DC 8.4+, where it replaced the more general purpose API 'createmeta'.
         For details see: https://confluence.atlassian.com/jiracore/createmeta-rest-endpoint-to-be-removed-975040986.html
 
         Args:
@@ -2215,22 +2643,22 @@ class JIRA:
 
     def createmeta(
         self,
-        projectKeys: tuple[str, str] | str | None = None,
-        projectIds: list | tuple[str, str] = [],
-        issuetypeIds: list[str] | None = None,
-        issuetypeNames: str | None = None,
+        projectKeys: str | Sequence[str] | None = None,
+        projectIds: str | Sequence[str | int] = [],
+        issuetypeIds: str | Sequence[str | int] | None = None,
+        issuetypeNames: str | Sequence[str] | None = None,
         expand: str | None = None,
     ) -> dict[str, Any]:
         """Get the metadata required to create issues, optionally filtered by projects and issue types.
 
         Args:
-            projectKeys (Optional[Union[Tuple[str, str], str]]): keys of the projects to filter the results with.
+            projectKeys (str | Sequence[str] | None): keys of the projects to filter the results with.
               Can be a single value or a comma-delimited string. May be combined with projectIds.
-            projectIds (Union[List, Tuple[str, str]]): IDs of the projects to filter the results with.
+            projectIds (str | Sequence[str | int]): IDs of the projects to filter the results with.
               Can be a single value or a comma-delimited string. May be combined with projectKeys.
-            issuetypeIds (Optional[List[str]]): IDs of the issue types to filter the results with.
+            issuetypeIds (str | Sequence[str | int] | None): IDs of the issue types to filter the results with.
               Can be a single value or a comma-delimited string. May be combined with issuetypeNames.
-            issuetypeNames (Optional[str]): Names of the issue types to filter the results with.
+            issuetypeNames (str | Sequence[str] | None): Names of the issue types to filter the results with.
               Can be a single value or a comma-delimited string. May be combined with issuetypeIds.
             expand (Optional[str]): extra information to fetch inside each resource.
 
@@ -2280,16 +2708,27 @@ class JIRA:
         """
         return user.accountId if self._is_cloud else user.name
 
-    def _get_user_id(self, user: str | None) -> str | None:
+    def _is_same_user(self, candidate: User, user: str) -> bool:
+        email = getattr(candidate, "emailAddress", None)
+        return self._get_user_identifier(candidate) == user or (
+            isinstance(email, str) and email.lower() == user.lower()
+        )
+
+    def _get_user_id(self, user: str | User | None) -> str | None:
         """Internal method for translating a user search (str) to an id.
 
-        Return None and -1 unchanged.
+        Return None and -1 unchanged. A :class:`~jira.resources.User` gives its identifier
+        directly. On Cloud, a value that already is an account id is also returned
+        unchanged. Anything else runs a user search. A result matches when its identifier
+        or email address equals ``user``; on Cloud, an email that finds exactly one account
+        also matches. Without a match, the first result is used and a warning says so.
 
         This function uses :py:meth:`JIRA.search_users` to find the user and then using :py:meth:`JIRA._get_user_identifier` extracts
         the relevant identifier property depending on whether the instance is a Cloud or self-hosted Instance.
 
         Args:
-            user (Optional[str]): The search term used for finding a user. None, '-1' and -1 are equivalent to 'Unassigned'.
+            user (str | User | None): The search term used for finding a user, a Cloud account id, or a User.
+              None, '-1' and -1 are equivalent to 'Unassigned'.
 
         Raises:
             JIRAError: If any error occurs.
@@ -2297,10 +2736,16 @@ class JIRA:
         Returns:
             Optional[str]: The Jira user's identifier. Or "-1" and None unchanged.
         """
+        if isinstance(user, User):
+            return self._get_user_identifier(user)
         if user in (None, -1, "-1"):
             return user
+        if self._is_cloud and isinstance(user, str) and CLOUD_ACCOUNT_ID_RE.match(user):
+            # The caller already has the identifier the Cloud API expects. Searching for
+            # it would need the "Browse users and groups" global permission, which app
+            # and bot accounts commonly do not have.
+            return user
         try:
-            user_obj: User
             if self._is_cloud:
                 users = self.search_users(query=user, maxResults=20)
             else:
@@ -2309,23 +2754,35 @@ class JIRA:
             if len(users) < 1:
                 raise JIRAError(f"No matching user found for: '{user}'")
 
-            matches = []
-            if len(users) > 1:
-                matches = [u for u in users if self._get_user_identifier(u) == user]
-            user_obj = matches[0] if matches else users[0]
-
+            matches = [u for u in users if self._is_same_user(u, user)]
+            if not matches and self._is_cloud and len(users) == 1 and "@" in user:
+                # Cloud's user search matches the query against emailAddress, but
+                # usually hides that field in the response, so a single account
+                # found for an email cannot be checked and is the requested user.
+                # https://developer.atlassian.com/cloud/jira/platform/rest/v2/api-group-user-search/#api-rest-api-2-user-search-get
+                matches = users
         except Exception as e:
             raise JIRAError(str(e))
+        if not matches:
+            warnings.warn(
+                f"No user with identifier {user!r}; using first search result. "
+                "Pass a User object, or an account id on Jira Cloud.",
+                stacklevel=4,
+            )
+        user_obj = matches[0] if matches else users[0]
         return self._get_user_identifier(user_obj)
 
     # non-resource
     @translate_resource_args
-    def assign_issue(self, issue: int | str, assignee: str | None) -> bool:
+    def assign_issue(
+        self, issue: str | int | Issue, assignee: str | User | None
+    ) -> bool:
         """Assign an issue to a user.
 
         Args:
-            issue (Union[int, str]): the issue ID or key to assign
-            assignee (str): the user to assign the issue to. None will set it to unassigned. -1 will set it to Automatic.
+            issue (str | int | Issue): the issue ID or key to assign
+            assignee (str | User | None): username (hosted) or account ID (Cloud) of the user to assign,
+              or the User object itself. None will set it to unassigned. -1 will set it to Automatic.
 
         Returns:
             bool
@@ -2339,7 +2796,7 @@ class JIRA:
     @translate_resource_args
     def comments(
         self,
-        issue: int | str,
+        issue: str | int | Issue,
         expand: str | None = None,
         start_at: int | None = None,
         max_results: int | None = None,
@@ -2348,7 +2805,7 @@ class JIRA:
         """Get a list of comment Resources of the issue provided.
 
         Args:
-            issue (Union[int, str]): the issue ID or key to get the comments from
+            issue (str | int | Issue): the issue ID or key to get the comments from
             expand (Optional[str]): extra information to fetch for each comment such as renderedBody and properties.
             start_at (Optional[int]): index of the first comment to return (page offset)
             max_results (Optional[int]): maximum number of comments to return
@@ -2376,13 +2833,13 @@ class JIRA:
 
     @translate_resource_args
     def comment(
-        self, issue: int | str, comment: str, expand: str | None = None
+        self, issue: str | int | Issue, comment: str | int, expand: str | None = None
     ) -> Comment:
         """Get a comment Resource from the server for the specified ID.
 
         Args:
-            issue (Union[int, str]): the issue ID or key to get the comment from
-            comment (str): ID of the comment to get
+            issue (str | int | Issue): the issue ID or key to get the comment from
+            comment (str | int): ID of the comment to get
             expand (Optional[str]): extra information to fetch for each comment such as renderedBody and properties.
 
         Returns:
@@ -2425,13 +2882,59 @@ class JIRA:
 
         return Comment(self._options, self._session, raw=json_loads(r))
 
+    # Comment properties
+
+    @translate_resource_args
+    def comment_properties(self, comment: str | int) -> list[CommentProperty]:
+        """Get a list of comment property Resources from the server for a comment.
+
+        Args:
+            comment (str | int): ID of the comment to get properties from
+
+        Returns:
+            List[CommentProperty]
+        """
+        r_json = self._get_json(f"comment/{comment}/properties")
+        properties = [
+            self.comment_property(comment, key["key"]) for key in r_json["keys"]
+        ]
+        return properties
+
+    @translate_resource_args
+    def comment_property(self, comment: str | int, key: str) -> CommentProperty:
+        """Get a specific comment property Resource from the server.
+
+        Args:
+            comment (str | int): ID of the comment to get the property from
+            key (str): Key of the property to get
+
+        Returns:
+            CommentProperty
+        """
+        return self._find_for_resource(CommentProperty, (comment, key))
+
+    @translate_resource_args
+    def add_comment_property(self, comment: str | int, key: str, data: Any) -> Response:
+        """Add or update a specific comment property Resource.
+
+        Args:
+            comment (str | int): ID of the comment to set the property to
+            key (str): Key of the property to set
+            data: The data to set for the property
+
+        Returns:
+            Response
+        """
+        url = self._get_url(f"comment/{comment}/properties/{key}")
+        return self._session.put(url, data=json.dumps(data))
+
     # non-resource
     @translate_resource_args
-    def editmeta(self, issue: str | int):
+    def editmeta(self, issue: str | int | Issue) -> dict[str, Any]:
         """Get the edit metadata for an issue.
 
         Args:
-            issue (Union[str, int]): the issue to get metadata for
+            issue (str | int | Issue): the issue to get metadata for
 
         Returns:
             Dict[str, Dict[str, Dict[str, Any]]]
@@ -2439,11 +2942,11 @@ class JIRA:
         return self._get_json("issue/" + str(issue) + "/editmeta")
 
     @translate_resource_args
-    def remote_links(self, issue: str | int) -> list[RemoteLink]:
+    def remote_links(self, issue: str | int | Issue) -> list[RemoteLink]:
         """Get a list of remote link Resources from an issue.
 
         Args:
-            issue (Union[str, int]): the issue to get remote links from
+            issue (str | int | Issue): the issue to get remote links from
 
         Returns:
             List[RemoteLink]
@@ -2456,12 +2959,12 @@ class JIRA:
         return remote_links
 
     @translate_resource_args
-    def remote_link(self, issue: str | int, id: str) -> RemoteLink:
+    def remote_link(self, issue: str | int | Issue, id: str | int) -> RemoteLink:
         """Get a remote link Resource from the server.
 
         Args:
-            issue (Union[str, int]): the issue holding the remote link
-            id (str): ID of the remote link
+            issue (str | int | Issue): the issue holding the remote link
+            id (str | int): ID of the remote link
 
         Returns:
             RemoteLink
@@ -2555,7 +3058,7 @@ class JIRA:
         remote_link = RemoteLink(self._options, self._session, raw=json_loads(r))
         return remote_link
 
-    def add_simple_link(self, issue: str, object: dict[str, Any]):
+    def add_simple_link(self, issue: str, object: dict[str, Any]) -> RemoteLink:
         """Add a simple remote link from an issue to web resource.
 
         This avoids the admin access problems from add_remote_link by just using a simple object and presuming all fields are correct
@@ -2582,12 +3085,17 @@ class JIRA:
 
     # non-resource
     @translate_resource_args
-    def transitions(self, issue: str | int | Issue, id: str | None = None, expand=None):
+    def transitions(
+        self,
+        issue: str | int | Issue,
+        id: str | int | None = None,
+        expand: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Get a list of the transitions available on the specified issue to the current user.
 
         Args:
             issue (Union[str, int, jira.resources.Issue]): ID or key of the issue to get the transitions from
-            id (Optional[str]): if present, get only the transition matching this ID
+            id (str | int | None): if present, get only the transition matching this ID
             expand (Optional): extra information to fetch inside each transition
 
         Returns:
@@ -2604,7 +3112,7 @@ class JIRA:
 
     def find_transitionid_by_name(
         self, issue: str | int | Issue, transition_name: str
-    ) -> int | None:
+    ) -> str | None:
         """Get a transitionid available on the specified issue to the current user.
 
         Look at https://developer.atlassian.com/static/rest/jira/6.1.html#d2e1074 for json reference
@@ -2614,10 +3122,10 @@ class JIRA:
             transition_name (str): name of transition we are looking for
 
         Returns:
-            Optional[int]: returns the id is found None when it's not
+            Optional[str]: returns the id is found None when it's not
         """
         transitions_json = self.transitions(issue)
-        id: int | None = None
+        id: str | None = None
 
         for transition in transitions_json:
             if transition["name"].lower() == transition_name.lower():
@@ -2629,12 +3137,12 @@ class JIRA:
     def transition_issue(
         self,
         issue: str | int | Issue,
-        transition: str,
+        transition: str | int,
         fields: dict[str, Any] | None = None,
         comment: str | None = None,
         worklog: str | None = None,
-        **fieldargs,
-    ):
+        **fieldargs: Any,
+    ) -> dict[str, Any]:
         """Perform a transition on an issue.
 
         Each keyword argument (other than the predefined ones) is treated as a field name and the argument's value is treated as the intended value for that field -- if the fields argument is used,
@@ -2642,19 +3150,19 @@ class JIRA:
 
         Args:
             issue (Union[str, int, jira.resources.Issue]): ID or key of the issue to perform the transition on
-            transition (str): ID or name of the transition to perform
+            transition (str | int): ID or name of the transition to perform
             fields (Optional[Dict[str,Any]]): a dict containing field names and the values to use.
             comment (Optional[str]): String to add as comment to the issue when performing the transition.
             worklog (Optional[str]): String to add as time spent on the issue when performing the transition.
             **fieldargs: If present, all other keyword arguments will be ignored
         """
-        transitionId: int | None = None
+        transitionId: int | str | None = None
 
         try:
             transitionId = int(transition)
         except Exception:
             # cannot cast to int, so try to find transitionId by name
-            transitionId = self.find_transitionid_by_name(issue, transition)
+            transitionId = self.find_transitionid_by_name(issue, str(transition))
             if transitionId is None:
                 raise JIRAError(f"Invalid transition name. {transition}")
 
@@ -2684,11 +3192,11 @@ class JIRA:
         return r_json
 
     @translate_resource_args
-    def votes(self, issue: str | int) -> Votes:
+    def votes(self, issue: str | int | Issue) -> Votes:
         """Get a votes Resource from the server.
 
         Args:
-            issue (Union[str, int]): ID or key of the issue to get the votes for
+            issue (str | int | Issue): ID or key of the issue to get the votes for
         Returns:
             Votes
         """
@@ -2696,12 +3204,12 @@ class JIRA:
 
     @translate_resource_args
     def project_issue_security_level_scheme(
-        self, project: str
+        self, project: str | int | Project
     ) -> IssueSecurityLevelScheme:
         """Get a IssueSecurityLevelScheme Resource from the server.
 
         Args:
-            project (str): ID or key of the project to get the IssueSecurityLevelScheme for
+            project (str | int | Project): ID or key of the project to get the IssueSecurityLevelScheme for
 
         Returns:
             IssueSecurityLevelScheme: The issue security level scheme
@@ -2709,11 +3217,13 @@ class JIRA:
         return self._find_for_resource(IssueSecurityLevelScheme, project)
 
     @translate_resource_args
-    def project_notification_scheme(self, project: str) -> NotificationScheme:
+    def project_notification_scheme(
+        self, project: str | int | Project
+    ) -> NotificationScheme:
         """Get a NotificationScheme Resource from the server.
 
         Args:
-            project (str): ID or key of the project to get the NotificationScheme for
+            project (str | int | Project): ID or key of the project to get the NotificationScheme for
 
         Returns:
             NotificationScheme: The notification scheme
@@ -2721,11 +3231,13 @@ class JIRA:
         return self._find_for_resource(NotificationScheme, project)
 
     @translate_resource_args
-    def project_permissionscheme(self, project: str) -> PermissionScheme:
+    def project_permissionscheme(
+        self, project: str | int | Project
+    ) -> PermissionScheme:
         """Get a PermissionScheme Resource from the server.
 
         Args:
-            project (str): ID or key of the project to get the permissionscheme for
+            project (str | int | Project): ID or key of the project to get the permissionscheme for
 
         Returns:
             PermissionScheme: The permission scheme
@@ -2733,11 +3245,11 @@ class JIRA:
         return self._find_for_resource(PermissionScheme, project)
 
     @translate_resource_args
-    def project_priority_scheme(self, project: str) -> PriorityScheme:
+    def project_priority_scheme(self, project: str | int | Project) -> PriorityScheme:
         """Get a PriorityScheme Resource from the server.
 
         Args:
-            project (str): ID or key of the project to get the PriorityScheme for
+            project (str | int | Project): ID or key of the project to get the PriorityScheme for
 
         Returns:
             PriorityScheme: The priority scheme
@@ -2745,11 +3257,11 @@ class JIRA:
         return self._find_for_resource(PriorityScheme, project)
 
     @translate_resource_args
-    def project_workflow_scheme(self, project: str) -> WorkflowScheme:
+    def project_workflow_scheme(self, project: str | int | Project) -> WorkflowScheme:
         """Get a WorkflowScheme Resource from the server.
 
         Args:
-            project (str): ID or key of the project to get the WorkflowScheme for
+            project (str | int | Project): ID or key of the project to get the WorkflowScheme for
 
         Returns:
             WorkflowScheme: The workflow scheme
@@ -2757,11 +3269,11 @@ class JIRA:
         return self._find_for_resource(WorkflowScheme, project)
 
     @translate_resource_args
-    def add_vote(self, issue: str | int) -> Response:
+    def add_vote(self, issue: str | int | Issue) -> Response:
         """Register a vote for the current authenticated user on an issue.
 
         Args:
-            issue (Union[str, int]): ID or key of the issue to vote on
+            issue (str | int | Issue): ID or key of the issue to vote on
 
         Returns:
             Response
@@ -2770,21 +3282,21 @@ class JIRA:
         return self._session.post(url)
 
     @translate_resource_args
-    def remove_vote(self, issue: str | int):
+    def remove_vote(self, issue: str | int | Issue) -> None:
         """Remove the current authenticated user's vote from an issue.
 
         Args:
-            issue (Union[str, int]): ID or key of the issue to remove vote on
+            issue (str | int | Issue): ID or key of the issue to remove vote on
         """
         url = self._get_url("issue/" + str(issue) + "/votes")
         self._session.delete(url)
 
     @translate_resource_args
-    def watchers(self, issue: str | int) -> Watchers:
+    def watchers(self, issue: str | int | Issue) -> Watchers:
         """Get a watchers Resource from the server for an issue.
 
         Args:
-            issue (Union[str, int]): ID or key of the issue to get the watchers for
+            issue (str | int | Issue): ID or key of the issue to get the watchers for
 
         Returns:
             Watchers
@@ -2792,28 +3304,29 @@ class JIRA:
         return self._find_for_resource(Watchers, issue)
 
     @translate_resource_args
-    def add_watcher(self, issue: str | int, watcher: str) -> Response:
+    def add_watcher(self, issue: str | int | Issue, watcher: str | User) -> Response:
         """Add a user to an issue's watchers list.
 
         Args:
-            issue (Union[str, int]): ID or key of the issue affected
-            watcher (str): name of the user to add to the watchers list
+            issue (str | int | Issue): ID or key of the issue affected
+            watcher (str | User): username (hosted) or account ID (Cloud) of the user to add to the watchers
+              list, or the User object itself.
 
         Returns:
             Response
         """
         url = self._get_url("issue/" + str(issue) + "/watchers")
-        # Use user_id when adding watcher
         watcher_id = self._get_user_id(watcher)
         return self._session.post(url, data=json.dumps(watcher_id))
 
     @translate_resource_args
-    def remove_watcher(self, issue: str | int, watcher: str) -> Response:
+    def remove_watcher(self, issue: str | int | Issue, watcher: str | User) -> Response:
         """Remove a user from an issue's watch list.
 
         Args:
-            issue (Union[str, int]): ID or key of the issue affected
-            watcher (str): name of the user to remove from the watchers list
+            issue (str | int | Issue): ID or key of the issue affected
+            watcher (str | User): username (hosted) or account ID (Cloud) of the user to remove from the
+              watchers list, or the User object itself.
 
         Returns:
             Response
@@ -2826,15 +3339,21 @@ class JIRA:
         return result
 
     @translate_resource_args
-    def worklogs(self, issue: str | int) -> list[Worklog]:
+    def worklogs(
+        self, issue: str | int | Issue, expand: str | None = None
+    ) -> list[Worklog]:
         """Get a list of worklog Resources from the server for an issue.
 
         Args:
-            issue (Union[str, int]): ID or key of the issue to get worklogs from
+            issue (str | int | Issue): ID or key of the issue to get worklogs from
+            expand (Optional[str]): extra information to fetch inside each resource
         Returns:
             List[Worklog]
         """
-        r_json = self._get_json("issue/" + str(issue) + "/worklog")
+        params = {}
+        if expand:
+            params["expand"] = expand
+        r_json = self._get_json("issue/" + str(issue) + "/worklog", params=params)
         worklogs = [
             Worklog(self._options, self._session, raw_worklog_json)
             for raw_worklog_json in r_json["worklogs"]
@@ -2842,24 +3361,27 @@ class JIRA:
         return worklogs
 
     @translate_resource_args
-    def worklog(self, issue: str | int, id: str) -> Worklog:
+    def worklog(
+        self, issue: str | int | Issue, id: str | int, expand: str | None = None
+    ) -> Worklog:
         """Get a specific worklog Resource from the server.
 
         Args:
-            issue (Union[str, int]): ID or key of the issue to get the worklog from
-            id (str): ID of the worklog to get
+            issue (str | int | Issue): ID or key of the issue to get the worklog from
+            id (str | int): ID of the worklog to get
+            expand (Optional[str]): extra information to fetch inside each resource
 
         Returns:
             Worklog
         """
-        return self._find_for_resource(Worklog, (issue, id))
+        return self._find_for_resource(Worklog, (issue, id), expand=expand)
 
     @translate_resource_args
     def add_worklog(
         self,
-        issue: str | int,
+        issue: str | int | Issue,
         timeSpent: str | None = None,
-        timeSpentSeconds: str | None = None,
+        timeSpentSeconds: int | str | None = None,
         adjustEstimate: str | None = None,
         newEstimate: str | None = None,
         reduceBy: str | None = None,
@@ -2867,13 +3389,15 @@ class JIRA:
         started: datetime.datetime | None = None,
         user: str | None = None,
         visibility: dict[str, Any] | None = None,
+        notify: bool = True,
+        properties: list[dict[str, Any]] | None = None,
     ) -> Worklog:
         """Add a new worklog entry on an issue and return a Resource for it.
 
         Args:
-            issue (Union[str, int]): the issue to add the worklog to
+            issue (str | int | Issue): the issue to add the worklog to
             timeSpent (Optional[str]): a worklog entry with this amount of time spent, e.g. "2d"
-            timeSpentSeconds (Optional[str]): a worklog entry with this amount of time spent in seconds
+            timeSpentSeconds (int | str | None): a worklog entry with this amount of time spent in seconds
             adjustEstimate (Optional[str]):  allows the user to provide specific instructions to update the remaining time estimate of the issue.
               The value can either be ``new``, ``leave``, ``manual`` or ``auto`` (default).
             newEstimate (Optional[str]): the new value for the remaining estimate field. e.g. "2d"
@@ -2884,6 +3408,13 @@ class JIRA:
             visibility (Optional[Dict[str,Any]]): Details about any restrictions in the visibility of the worklog.
                 Example of visibility options when creating or updating a worklog.
                 ``{ "type": "group", "value": "<string>", "identifier": "<string>"}``
+            notify (bool): Whether to email users watching the issue about the new worklog.
+              Jira Cloud honours this. Jira Server/DC does not document the parameter; it accepts
+              and ignores it. (Default: ``True``)
+            properties (list[dict[str, Any]] | None): Entity properties to store on the worklog,
+              each as ``{"key": "<string>", "value": <any JSON>}``. Jira Cloud only: Server and
+              Data Center worklogs have no properties field, so there the argument is left out
+              with a warning and the rest of the worklog is still added.
 
         Returns:
             Worklog
@@ -2895,6 +3426,8 @@ class JIRA:
             params["newEstimate"] = newEstimate
         if reduceBy is not None:
             params["reduceBy"] = reduceBy
+        if not notify:
+            params["notifyUsers"] = "false"
 
         data: dict[str, Any] = {}
         if timeSpent is not None:
@@ -2909,6 +3442,18 @@ class JIRA:
 
         if visibility is not None:
             data["visibility"] = visibility
+        if properties is not None and self._is_cloud:
+            data["properties"] = properties
+        elif properties is not None:
+            # Cloud's worklog has properties. The Server and DC worklog schema for
+            # addWorklog does not, up to the 11.x reference, and Jira answers HTTP 400:
+            # https://developer.atlassian.com/cloud/jira/platform/rest/v2/api-group-issue-worklogs/#api-rest-api-2-issue-issueidorkey-worklog-post
+            # https://developer.atlassian.com/server/jira/platform/rest/v11000/api-group-issue/
+            warnings.warn(
+                "add_worklog() did not send the 'properties' argument: Jira Server and"
+                " Data Center worklogs have no properties field.",
+                stacklevel=3,
+            )
         if started is not None:
             # based on REST Browser it needs: "2014-06-03T08:21:01.273+0000"
             if started.tzinfo is None:
@@ -2932,11 +3477,11 @@ class JIRA:
     # Issue properties
 
     @translate_resource_args
-    def issue_properties(self, issue: str) -> list[IssueProperty]:
+    def issue_properties(self, issue: str | int | Issue) -> list[IssueProperty]:
         """Get a list of issue property Resource from the server for an issue.
 
         Args:
-            issue (str): ID or key of the issue to get properties from
+            issue (str | int | Issue): ID or key of the issue to get properties from
 
         Returns:
             List[IssueProperty]
@@ -2946,11 +3491,11 @@ class JIRA:
         return properties
 
     @translate_resource_args
-    def issue_property(self, issue: str, key: str) -> IssueProperty:
+    def issue_property(self, issue: str | int | Issue, key: str) -> IssueProperty:
         """Get a specific issue property Resource from the server.
 
         Args:
-            issue (str): ID or key of the issue to get the property from
+            issue (str | int | Issue): ID or key of the issue to get the property from
             key (str): Key of the property to get
         Returns:
             IssueProperty
@@ -2958,11 +3503,13 @@ class JIRA:
         return self._find_for_resource(IssueProperty, (issue, key))
 
     @translate_resource_args
-    def add_issue_property(self, issue: str, key: str, data) -> Response:
+    def add_issue_property(
+        self, issue: str | int | Issue, key: str, data: Any
+    ) -> Response:
         """Add or update a specific issue property Resource.
 
         Args:
-            issue (str): ID or key of the issue to set the property to
+            issue (str | int | Issue): ID or key of the issue to set the property to
             key (str): Key of the property to set
             data: The data to set for the property
         Returns:
@@ -2977,8 +3524,8 @@ class JIRA:
     def create_issue_link(
         self,
         type: str | IssueLinkType,
-        inwardIssue: str,
-        outwardIssue: str,
+        inwardIssue: str | Issue,
+        outwardIssue: str | Issue,
         comment: dict[str, Any] | None = None,
     ) -> Response:
         """Create a link between two issues.
@@ -2998,44 +3545,55 @@ class JIRA:
         # let's see if we have the right issue link 'type' and fix it if needed
         issue_link_types = self.issue_link_types()
 
-        if type not in issue_link_types:
+        if isinstance(type, str):
+            # A name match wins over inward/outward text, which another type's
+            # name can duplicate.
+            link_type = next((lt for lt in issue_link_types if lt.name == type), None)
+            if link_type is None:
+                for lt in issue_link_types:
+                    if lt.outward == type:
+                        link_type = lt
+                        break
+                    if lt.inward == type:
+                        link_type = lt
+                        inwardIssue, outwardIssue = outwardIssue, inwardIssue
+                        break
+            if link_type is None:
+                self.log.warning(
+                    f"Warning: Specified issue link type {type} is not present in the list of link types"
+                )
+                link_type = IssueLinkType(self._options, self._session, {"name": type})
+            type = link_type
+        elif not isinstance(type, IssueLinkType):
+            raise TypeError("The specified issue link type is not valid")
+        elif type not in issue_link_types:
             self.log.warning(
                 "Warning: Specified issue link type is not present in the list of link types"
             )
-            for lt in issue_link_types:
-                if lt.outward == type:
-                    # we are smart to figure it out what he meant
-                    type = lt.name
-                    break
-                elif lt.inward == type:
-                    # so that's the reverse, so we fix the request
-                    type = lt.name
-                    inwardIssue, outwardIssue = outwardIssue, inwardIssue
-                    break
 
         data = {
-            "type": {"name": type},
-            "inwardIssue": {"key": inwardIssue},
-            "outwardIssue": {"key": outwardIssue},
+            "type": type.raw,
+            "inwardIssue": {"key": str(inwardIssue)},
+            "outwardIssue": {"key": str(outwardIssue)},
             "comment": comment,
         }
         url = self._get_url("issueLink")
         return self._session.post(url, data=json.dumps(data))
 
-    def delete_issue_link(self, id: str):
+    def delete_issue_link(self, id: str | int) -> Response:
         """Delete a link between two issues.
 
         Args:
-            id (str): ID of the issue link to delete
+            id (str | int): ID of the issue link to delete
         """
-        url = self._get_url("issueLink") + "/" + id
+        url = self._get_url(f"issueLink/{id}")
         return self._session.delete(url)
 
-    def issue_link(self, id: str) -> IssueLink:
+    def issue_link(self, id: str | int) -> IssueLink:
         """Get an issue link Resource from the server.
 
         Args:
-            id (str): ID of the issue link to get
+            id (str | int): ID of the issue link to get
 
         Returns:
             IssueLink
@@ -3061,11 +3619,11 @@ class JIRA:
             ]
         return self._cached_issue_link_types
 
-    def issue_link_type(self, id: str) -> IssueLinkType:
+    def issue_link_type(self, id: str | int) -> IssueLinkType:
         """Get an issue link type Resource from the server.
 
         Args:
-            id (str): ID of the issue link type to get
+            id (str | int): ID of the issue link type to get
 
         Returns:
             IssueLinkType
@@ -3091,11 +3649,11 @@ class JIRA:
         self,
         project: str,
         startAt: int = 0,
-        maxResults: int = 50,
+        maxResults: int | Literal[False] = 50,
     ) -> ResultList[IssueType]:
         """Get a list of issue type Resources available in a given project from the server.
 
-        This API was introduced in JIRA Server / DC 8.4 as a replacement for the more general purpose API 'createmeta'.
+        Available on Jira Cloud and on Jira Server / DC 8.4+, where it replaced the more general purpose API 'createmeta'.
         For details see: https://confluence.atlassian.com/jiracore/createmeta-rest-endpoint-to-be-removed-975040986.html
 
         Args:
@@ -3109,7 +3667,7 @@ class JIRA:
         self._check_createmeta_issuetypes()
         issue_types = self._fetch_pages(
             IssueType,
-            "values",
+            "issueTypes" if self._is_cloud else "values",
             f"issue/createmeta/{project}/issuetypes",
             startAt=startAt,
             maxResults=maxResults,
@@ -3121,11 +3679,11 @@ class JIRA:
         project: str,
         issue_type: str,
         startAt: int = 0,
-        maxResults: int = 50,
+        maxResults: int | Literal[False] = 50,
     ) -> ResultList[Field]:
         """Get a list of field type Resources available for a project and issue type from the server.
 
-        This API was introduced in JIRA Server / DC 8.4 as a replacement for the more general purpose API 'createmeta'.
+        Available on Jira Cloud and on Jira Server / DC 8.4+, where it replaced the more general purpose API 'createmeta'.
         For details see: https://confluence.atlassian.com/jiracore/createmeta-rest-endpoint-to-be-removed-975040986.html
 
         Args:
@@ -3140,18 +3698,18 @@ class JIRA:
         self._check_createmeta_issuetypes()
         fields = self._fetch_pages(
             Field,
-            "values",
+            "fields" if self._is_cloud else "values",
             f"issue/createmeta/{project}/issuetypes/{issue_type}",
             startAt=startAt,
             maxResults=maxResults,
         )
         return fields
 
-    def issue_type(self, id: str) -> IssueType:
+    def issue_type(self, id: str | int) -> IssueType:
         """Get an issue type Resource from the server.
 
         Args:
-            id (str): ID of the issue type to get
+            id (str | int): ID of the issue type to get
 
         Returns:
             IssueType
@@ -3204,7 +3762,7 @@ class JIRA:
         ]
         return request_types
 
-    def request_type_by_name(self, service_desk: ServiceDesk, name: str):
+    def request_type_by_name(self, service_desk: ServiceDesk, name: str) -> RequestType:
         request_types = self.request_types(service_desk)
         try:
             request_type = [rt for rt in request_types if rt.name == name][0]
@@ -3218,11 +3776,11 @@ class JIRA:
     def my_permissions(
         self,
         projectKey: str | None = None,
-        projectId: str | None = None,
+        projectId: str | int | None = None,
         issueKey: str | None = None,
-        issueId: str | None = None,
+        issueId: str | int | None = None,
         permissions: str | None = None,
-    ) -> dict[str, dict[str, dict[str, str]]]:
+    ) -> dict[str, dict[str, dict[str, Any]]]:
         """Get a dict of all available permissions on the server.
 
         ``permissions`` is a comma-separated value list of permission keys that is
@@ -3231,15 +3789,15 @@ class JIRA:
 
         Args:
             projectKey (Optional[str]): limit returned permissions to the specified project
-            projectId (Optional[str]): limit returned permissions to the specified project
+            projectId (str | int | None): limit returned permissions to the specified project
             issueKey (Optional[str]): limit returned permissions to the specified issue
-            issueId (Optional[str]): limit returned permissions to the specified issue
+            issueId (str | int | None): limit returned permissions to the specified issue
             permissions (Optional[str]): limit returned permissions to the specified csv permission keys (cloud required field)
 
         Returns:
             Dict[str, Dict[str, Dict[str, str]]]
         """
-        params = {}
+        params: dict[str, str | int] = {}
         if projectKey is not None:
             params["projectKey"] = projectKey
         if projectId is not None:
@@ -3268,11 +3826,11 @@ class JIRA:
         ]
         return priorities
 
-    def priority(self, id: str) -> Priority:
+    def priority(self, id: str | int) -> Priority:
         """Get a priority Resource from the server.
 
         Args:
-            id (str): ID of the priority to get
+            id (str | int): ID of the priority to get
 
         Returns:
             Priority
@@ -3300,11 +3858,11 @@ class JIRA:
         ]
         return projects
 
-    def project(self, id: str, expand: str | None = None) -> Project:
+    def project(self, id: str | int, expand: str | None = None) -> Project:
         """Get a project Resource from the server.
 
         Args:
-            id (str): ID or key of the project to get
+            id (str | int): ID or key of the project to get
             expand (Optional[str]): extra information to fetch for the project such as projectKeys and description.
 
         Returns:
@@ -3314,31 +3872,29 @@ class JIRA:
 
     # non-resource
     @translate_resource_args
-    def project_avatars(self, project: str):
+    def project_avatars(self, project: str | int | Project) -> dict[str, Any]:
         """Get a dict of all avatars for a project visible to the current authenticated user.
 
         Args:
-            project (str): ID or key of the project to get avatars for
+            project (str | int | Project): ID or key of the project to get avatars for
         """
-        return self._get_json("project/" + project + "/avatars")
+        return self._get_json(f"project/{project}/avatars")
 
     @translate_resource_args
     def create_temp_project_avatar(
         self,
-        project: str,
+        project: str | int | Project,
         filename: str,
         size: int,
         avatar_img: bytes,
         contentType: str | None = None,
         auto_confirm: bool = False,
-    ):
+    ) -> dict[str, Any]:
         """Register an image file as a project avatar.
 
         The avatar created is temporary and must be confirmed before it can be used.
 
-        Avatar images are specified by a filename, size, and file object. By default, the client will attempt to autodetect the picture's content type
-        this mechanism relies on libmagic and will not work out of the box on Windows systems
-        (see `Their Documentation <https://filemagic.readthedocs.io/en/latest/guide.html>`_ for details on how to install support).
+        Avatar images are specified by a filename, size, and file object. By default, the client will attempt to autodetect the picture's content type and raises ValueError if it is not BMP, GIF, JPEG, PNG or WBMP.
 
         The ``contentType`` argument can be used to explicitly set the value (note that Jira will reject any type other than the well-known ones for images, e.g. ``image/jpg``, ``image/png``, etc.)
 
@@ -3348,7 +3904,7 @@ class JIRA:
         pass the 'auto_confirm' argument with a truthy value and :py:meth:`confirm_project_avatar` will be called for you before this method returns.
 
         Args:
-            project (str): ID or key of the project to create the avatar in
+            project (str | int | Project): ID or key of the project to create the avatar in
             filename (str): name of the avatar file
             size (int): size of the avatar file
             avatar_img (bytes): file-like object holding the avatar
@@ -3369,7 +3925,7 @@ class JIRA:
             # try to detect content-type, this may return None
             headers["content-type"] = self._get_mime_type(avatar_img)
 
-        url = self._get_url("project/" + project + "/avatar/temporary")
+        url = self._get_url(f"project/{project}/avatar/temporary")
         r = self._session.post(url, params=params, headers=headers, data=avatar_img)
 
         cropping_properties: dict[str, Any] = json_loads(r)
@@ -3379,7 +3935,9 @@ class JIRA:
             return cropping_properties
 
     @translate_resource_args
-    def confirm_project_avatar(self, project: str, cropping_properties: dict[str, Any]):
+    def confirm_project_avatar(
+        self, project: str | int | Project, cropping_properties: dict[str, Any]
+    ) -> dict[str, Any]:
         """Confirm the temporary avatar image previously uploaded with the specified cropping.
 
         After a successful registry with :py:meth:`create_temp_project_avatar`, use this method to confirm the avatar for use.
@@ -3387,50 +3945,52 @@ class JIRA:
         the return value of :py:meth:`create_temp_project_avatar` should be used for this argument.
 
         Args:
-            project (str): ID or key of the project to confirm the avatar in
+            project (str | int | Project): ID or key of the project to confirm the avatar in
             cropping_properties (Dict[str,Any]): a dict of cropping properties from :py:meth:`create_temp_project_avatar`
         """
         data = cropping_properties
-        url = self._get_url("project/" + project + "/avatar")
+        url = self._get_url(f"project/{project}/avatar")
         r = self._session.post(url, data=json.dumps(data))
 
         return json_loads(r)
 
     @translate_resource_args
-    def set_project_avatar(self, project: str, avatar: str):
+    def set_project_avatar(self, project: str | int | Project, avatar: str) -> None:
         """Set a project's avatar.
 
         Args:
-            project (str): ID or key of the project to set the avatar on
+            project (str | int | Project): ID or key of the project to set the avatar on
             avatar (str): ID of the avatar to set
         """
-        self._set_avatar(None, self._get_url("project/" + project + "/avatar"), avatar)
+        self._set_avatar(None, self._get_url(f"project/{project}/avatar"), avatar)
 
     @translate_resource_args
-    def delete_project_avatar(self, project: str, avatar: str) -> Response:
+    def delete_project_avatar(
+        self, project: str | int | Project, avatar: str
+    ) -> Response:
         """Delete a project's avatar.
 
         Args:
-            project (str): ID or key of the project to delete the avatar from
+            project (str | int | Project): ID or key of the project to delete the avatar from
             avatar (str): ID of the avatar to delete
 
         Returns:
             Response
         """
-        url = self._get_url("project/" + project + "/avatar/" + avatar)
+        url = self._get_url(f"project/{project}/avatar/{avatar}")
         return self._session.delete(url)
 
     @translate_resource_args
-    def project_components(self, project: str) -> list[Component]:
+    def project_components(self, project: str | int | Project) -> list[Component]:
         """Get a list of component Resources present on a project.
 
         Args:
-            project (str): ID or key of the project to get components from
+            project (str | int | Project): ID or key of the project to get components from
 
         Returns:
             List[Component]
         """
-        r_json = self._get_json("project/" + project + "/components")
+        r_json = self._get_json(f"project/{project}/components")
         components = [
             Component(self._options, self._session, raw_comp_json)
             for raw_comp_json in r_json
@@ -3438,16 +3998,35 @@ class JIRA:
         return components
 
     @translate_resource_args
-    def project_versions(self, project: str) -> list[Version]:
+    def project_securitylevels(
+        self, project: str | int | Project
+    ) -> list[SecurityLevel]:
+        """Get a list of securitylevel Resources for the current user on a project.
+
+        Args:
+            project (str | int | Project): ID or key of the project to get securitylevels of
+
+        Returns:
+            List[SecurityLevel]
+        """
+        r_json = self._get_json(f"project/{project}/securitylevel")
+        security_levels = [
+            SecurityLevel(self._options, self._session, raw_securitylevel_json)
+            for raw_securitylevel_json in r_json["levels"]
+        ]
+        return security_levels
+
+    @translate_resource_args
+    def project_versions(self, project: str | int | Project) -> list[Version]:
         """Get a list of version Resources present on a project.
 
         Args:
-            project (str): ID or key of the project to get versions from
+            project (str | int | Project): ID or key of the project to get versions from
 
         Returns:
             List[Version]
         """
-        r_json = self._get_json("project/" + project + "/versions")
+        r_json = self._get_json(f"project/{project}/versions")
         versions = [
             Version(self._options, self._session, raw_ver_json)
             for raw_ver_json in r_json
@@ -3456,12 +4035,12 @@ class JIRA:
 
     @translate_resource_args
     def get_project_version_by_name(
-        self, project: str, version_name: str
+        self, project: str | int | Project, version_name: str
     ) -> Version | None:
         """Get a version Resource by its name present on a project.
 
         Args:
-            project (str): ID or key of the project to get versions from
+            project (str | int | Project): ID or key of the project to get versions from
             version_name (str): name of the version to search for
 
         Returns:
@@ -3474,11 +4053,13 @@ class JIRA:
         return None
 
     @translate_resource_args
-    def rename_version(self, project: str, old_name: str, new_name: str) -> None:
+    def rename_version(
+        self, project: str | int | Project, old_name: str, new_name: str
+    ) -> None:
         """Rename a version Resource on a project.
 
         Args:
-            project (str): ID or key of the project to get versions from
+            project (str | int | Project): ID or key of the project to get versions from
             old_name (str): old name of the version to rename
             new_name (str): new name of the version to rename
         """
@@ -3488,16 +4069,16 @@ class JIRA:
 
     # non-resource
     @translate_resource_args
-    def project_roles(self, project: str) -> dict[str, dict[str, str]]:
+    def project_roles(self, project: str | int | Project) -> dict[str, dict[str, str]]:
         """Get a dict of role names to resource locations for a project.
 
         Args:
-            project (str): ID or key of the project to get roles from
+            project (str | int | Project): ID or key of the project to get roles from
 
         Returns:
             Dict[str, Dict[str, str]]
         """
-        path = "project/" + project + "/role"
+        path = f"project/{project}/role"
         _rolesdict: dict[str, str] = self._get_json(path)
         rolesdict: dict[str, dict[str, str]] = {}
 
@@ -3510,12 +4091,12 @@ class JIRA:
         # TODO(ssbarnea): return a list of Roles()
 
     @translate_resource_args
-    def project_role(self, project: str, id: str) -> Role:
+    def project_role(self, project: str | int | Project, id: int | str) -> Role:
         """Get a role Resource.
 
         Args:
-            project (str): ID or key of the project to get the role from
-            id (str): ID of the role to get
+            project (str | int | Project): ID or key of the project to get the role from
+            id (int | str): ID of the role to get
 
         Returns:
             Role
@@ -3539,11 +4120,11 @@ class JIRA:
         ]
         return resolutions
 
-    def resolution(self, id: str) -> Resolution:
+    def resolution(self, id: str | int) -> Resolution:
         """Get a resolution Resource from the server.
 
         Args:
-            id (str): ID of the resolution to get
+            id (str | int): ID of the resolution to get
 
         Returns:
             Resolution
@@ -3557,7 +4138,7 @@ class JIRA:
         self,
         jql_str: str,
         startAt: int = 0,
-        maxResults: int = 50,
+        maxResults: int | Literal[False] = 50,
         validate_query: bool = True,
         fields: str | list[str] | None = "*all",
         expand: str | None = None,
@@ -3572,7 +4153,7 @@ class JIRA:
         self,
         jql_str: str,
         startAt: int = 0,
-        maxResults: int = 50,
+        maxResults: int | Literal[False] = 50,
         validate_query: bool = True,
         fields: str | list[str] | None = "*all",
         expand: str | None = None,
@@ -3586,7 +4167,7 @@ class JIRA:
         self,
         jql_str: str,
         startAt: int = 0,
-        maxResults: int = 50,
+        maxResults: int | Literal[False] = 50,
         validate_query: bool = True,
         fields: str | list[str] | None = "*all",
         expand: str | None = None,
@@ -3603,6 +4184,8 @@ class JIRA:
             maxResults (int): Maximum number of issues to return.
               Total number of results is available in the ``total`` attribute of the returned :class:`ResultList`.
               If maxResults evaluates to False, it will try to get all issues in batches. (Default: ``50``)
+              If maxResults is larger than the page size the server allows (100 on Jira Cloud),
+              the issues are fetched in multiple requests (not with ``json_result=True``).
             validate_query (bool): True to validate the query. (Default: ``True``)
             fields (Optional[Union[str, List[str]]]): comma-separated string or list of issue fields to include in the results.
               Default is to include all fields.
@@ -3621,7 +4204,7 @@ class JIRA:
 
         if self._is_cloud:
             if startAt == 0:
-                return self.enhanced_search_issues(
+                results = self.enhanced_search_issues(
                     jql_str=jql_str,
                     maxResults=maxResults,
                     fields=fields,
@@ -3630,19 +4213,17 @@ class JIRA:
                     json_result=json_result,
                     use_post=use_post,
                 )
+                if results is None:
+                    raise JIRAError(
+                        "`enhanced_search_issues` is only available on Jira Cloud."
+                    )
+                return results
             else:
                 raise JIRAError(
                     "The `search` API is deprecated in Jira Cloud. Use `enhanced_search_issues` method instead."
                 )
 
-        # this will translate JQL field names to REST API Name
-        # most people do know the JQL names so this will help them use the API easier
-        untranslate = {}  # use to add friendly aliases when we get the results back
-        if self._fields_cache:
-            for i, field in enumerate(fields):
-                if field in self._fields_cache:
-                    untranslate[self._fields_cache[field]] = fields[i]
-                    fields[i] = self._fields_cache[field]
+        untranslate = self._translate_field_names(fields)
 
         search_params = {
             "jql": jql_str,
@@ -3678,22 +4259,61 @@ class JIRA:
             use_post=use_post,
         )
 
-        if untranslate:
-            iss: Issue
-            for iss in issues:
-                for k, v in untranslate.items():
-                    if iss.raw:
-                        if k in iss.raw.get("fields", {}):
-                            iss.raw["fields"][v] = iss.raw["fields"][k]
+        self._add_field_aliases(issues, untranslate)
 
         return issues
+
+    @overload
+    def enhanced_search_issues(
+        self,
+        jql_str: str,
+        nextPageToken: str | None = None,
+        maxResults: int = 50,
+        fields: str | list[str] | None = "*all",
+        expand: str | None = None,
+        reconcileIssues: list[int] | None = None,
+        properties: str | None = None,
+        *,
+        json_result: Literal[False] = False,
+        use_post: bool = False,
+    ) -> ResultList[Issue] | None: ...
+
+    @overload
+    def enhanced_search_issues(
+        self,
+        jql_str: str,
+        nextPageToken: str | None = None,
+        maxResults: int = 50,
+        fields: str | list[str] | None = "*all",
+        expand: str | None = None,
+        reconcileIssues: list[int] | None = None,
+        properties: str | None = None,
+        *,
+        json_result: Literal[True],
+        use_post: bool = False,
+    ) -> dict[str, Any] | None: ...
+
+    @overload
+    def enhanced_search_issues(
+        self,
+        jql_str: str,
+        nextPageToken: str | None = None,
+        maxResults: int = 50,
+        fields: str | list[str] | None = "*all",
+        expand: str | None = None,
+        reconcileIssues: list[int] | None = None,
+        properties: str | None = None,
+        *,
+        json_result: bool,
+        use_post: bool = False,
+    ) -> dict[str, Any] | ResultList[Issue] | None: ...
 
     @cloud_api
     def enhanced_search_issues(
         self,
         jql_str: str,
         nextPageToken: str | None = None,
-        maxResults: int = 50,
+        maxResults: int | Literal[False] = 50,
         fields: str | list[str] | None = "*all",
         expand: str | None = None,
         reconcileIssues: list[int] | None = None,
@@ -3710,6 +4330,8 @@ class JIRA:
             maxResults (int): Maximum number of issues to return.
               Total number of results is available in the ``total`` attribute of the returned :class:`ResultList`.
               If maxResults evaluates to False, it will try to get all issues in batches. (Default: ``50``)
+              If maxResults is larger than the page size the server allows (100 on Jira Cloud),
+              the issues are fetched in multiple requests (not with ``json_result=True``).
             fields (Optional[Union[str, List[str]]]): comma-separated string or list of issue fields to include in the results.
               Default is to include all fields If you don't require fields, set it to empty string ``''``.
             expand (Optional[str]): extra information to fetch inside each resource.
@@ -3719,22 +4341,15 @@ class JIRA:
             use_post (bool): True to use POST endpoint to fetch issues.
 
         Returns:
-            Union[Dict, ResultList]: JSON Dict if ``json_result=True``, otherwise a `ResultList`.
+            Union[Dict, ResultList, None]: JSON Dict if ``json_result=True``, otherwise a `ResultList`.
+              ``None`` off Jira Cloud.
         """
         if isinstance(fields, str):
             fields = fields.split(",")
         elif fields is None:
             fields = ["*all"]
 
-        untranslate = {}  # use to add friendly aliases when we get the results back
-        if fields:
-            # this will translate JQL field names to REST API Name
-            # most people do know the JQL names so this will help them use the API easier
-            if self._fields_cache:
-                for i, field in enumerate(fields):
-                    if field in self._fields_cache:
-                        untranslate[self._fields_cache[field]] = fields[i]
-                        fields[i] = self._fields_cache[field]
+        untranslate = self._translate_field_names(fields)
 
         search_params: dict[str, Any] = {
             "jql": jql_str,
@@ -3767,16 +4382,24 @@ class JIRA:
             params=search_params,
             use_post=use_post,
         )
+        if issues is None:
+            raise JIRAError(
+                "Token-paged search (`search/jql`) is only available on Jira Cloud."
+            )
 
-        if untranslate:
-            iss: Issue
-            for iss in issues:
-                for k, v in untranslate.items():
-                    if iss.raw:
-                        if k in iss.raw.get("fields", {}):
-                            iss.raw["fields"][v] = iss.raw["fields"][k]
+        self._add_field_aliases(issues, untranslate)
 
         return issues
+
+    @overload
+    def approximate_issue_count(
+        self, jql_str: str, *, json_result: Literal[False] = False
+    ) -> int | None: ...
+
+    @overload
+    def approximate_issue_count(
+        self, jql_str: str, *, json_result: Literal[True]
+    ) -> dict[str, Any] | None: ...
 
     @cloud_api
     def approximate_issue_count(
@@ -3792,7 +4415,8 @@ class JIRA:
             json_result (bool): If True, returns the full JSON response. Defaults to False.
 
         Returns:
-            int | dict[str, Any]: The issue count if json_result is False, else the raw JSON response.
+            int | dict[str, Any] | None: The issue count if json_result is False, else the raw JSON response.
+              ``None`` off Jira Cloud.
         """
         if not self._is_cloud:
             raise ValueError(
@@ -3810,12 +4434,93 @@ class JIRA:
 
         return response_json.get("count", 0)
 
+    # Archive Issues
+    def archive_issues(self, issues: Iterable[str | int | Issue]) -> dict[str, Any]:
+        """Archive issues.
+
+        Jira Cloud needs the Premium or Enterprise plan and takes up to 1000 issues per
+        call. It archives what it can and reports the issues it could not in ``errors``.
+
+        Server and Data Center have no batch call, so each issue is archived with its own
+        ``PUT issue/{key}/archive`` request. That endpoint needs Jira 8.0, and Atlassian
+        documents HTTP 403 from an instance without a Data Center license. The first
+        issue Jira refuses raises :class:`~jira.exceptions.JIRAError`, and the issues
+        archived before it stay archived.
+
+        Args:
+            issues (Iterable[str | int | Issue]): Issues to archive, as keys, ids or
+              :class:`~jira.resources.Issue` objects.
+
+        Raises:
+            JIRAError: On Server and Data Center, for the first issue Jira refuses.
+            NotImplementedError: On Server and Data Center older than Jira 8.0.
+
+        Returns:
+            dict[str, Any]: ``numberOfIssuesUpdated`` and ``errors``. On Cloud, ``errors``
+            maps each failure reason (e.g. ``issuesNotFound``) to a dict with ``count``,
+            ``issueIdsOrKeys`` and ``message``. On Server and Data Center it is empty.
+        """
+        return self._set_archived(issues, "archive", "archive", (8, 0, 0))
+
+    def unarchive_issues(self, issues: Iterable[str | int | Issue]) -> dict[str, Any]:
+        """Unarchive issues.
+
+        Server and Data Center restore each issue with its own
+        ``PUT issue/{key}/restore`` request, which needs Jira 8.1. Failures are handled
+        as in :py:meth:`archive_issues`.
+
+        Args:
+            issues (Iterable[str | int | Issue]): Issues to unarchive, as keys, ids or
+              :class:`~jira.resources.Issue` objects.
+
+        Raises:
+            JIRAError: On Server and Data Center, for the first issue Jira refuses.
+            NotImplementedError: On Server and Data Center older than Jira 8.1.
+
+        Returns:
+            dict[str, Any]: Same shape as :py:meth:`archive_issues`.
+        """
+        return self._set_archived(issues, "unarchive", "restore", (8, 1, 0))
+
+    def _set_archived(
+        self,
+        issues: Iterable[str | int | Issue],
+        cloud_action: str,
+        server_action: str,
+        server_since: tuple[int, int, int],
+    ) -> dict[str, Any]:
+        keys = [
+            issue.key if isinstance(issue, Issue) else str(issue) for issue in issues
+        ]
+        if self._is_cloud:
+            # https://developer.atlassian.com/cloud/jira/platform/rest/v2/api-group-issues/#api-rest-api-2-issue-archive-put
+            # https://developer.atlassian.com/cloud/jira/platform/rest/v2/api-group-issues/#api-rest-api-2-issue-unarchive-put
+            url = self._get_url(f"issue/{cloud_action}")
+            response = self._session.put(url, data=json.dumps({"issueIdsOrKeys": keys}))
+            return json_loads(response)
+
+        # Older Jira answers 404 for the unknown endpoint, which would read as the
+        # first issue being missing. Archive first appears in the 8.0.0 reference
+        # and restore in 8.1.0:
+        # https://docs.atlassian.com/software/jira/docs/api/REST/8.0.0/#api/2/issue-archiveIssue
+        # https://docs.atlassian.com/software/jira/docs/api/REST/8.1.0/#api/2/issue-restoreIssue
+        if self._version < server_since:
+            raise NotImplementedError(
+                f"PUT issue/{{key}}/{server_action} needs Jira"
+                f" {'.'.join(map(str, server_since[:2]))} or later,"
+                f" this server is {'.'.join(map(str, self._version))}."
+            )
+
+        for key in keys:
+            self._session.put(self._get_url(f"issue/{key}/{server_action}"))
+        return {"numberOfIssuesUpdated": len(keys), "errors": {}}
+
     # Security levels
-    def security_level(self, id: str) -> SecurityLevel:
+    def security_level(self, id: str | int) -> SecurityLevel:
         """Get a security level Resource.
 
         Args:
-            id (str): ID of the security level to get
+            id (str | int): ID of the security level to get
 
         Returns:
             SecurityLevel
@@ -3883,11 +4588,11 @@ class JIRA:
         ]
         return issue_types
 
-    def status(self, id: str) -> Status:
+    def status(self, id: str | int) -> Status:
         """Get a status Resource from the server.
 
         Args:
-            id (str): ID of the status resource to get
+            id (str | int): ID of the status resource to get
 
         Returns:
             Status
@@ -3909,11 +4614,11 @@ class JIRA:
         ]
         return statuscategories
 
-    def statuscategory(self, id: int) -> StatusCategory:
+    def statuscategory(self, id: int | str) -> StatusCategory:
         """Get a status category Resource from the server.
 
         Args:
-            id (int): ID of the status category resource to get
+            id (int | str): ID of the status category resource to get
 
         Returns:
             StatusCategory
@@ -3945,23 +4650,35 @@ class JIRA:
 
     def search_assignable_users_for_projects(
         self,
-        username: str,
-        projectKeys: str,
+        username: str | None = None,
+        projectKeys: str | None = None,
         startAt: int = 0,
         maxResults: int = 50,
+        *,
+        accountId: str | None = None,
     ) -> ResultList:
         """Get a list of user Resources that match the search string and can be assigned issues for projects.
 
         Args:
-            username (str): A string to match usernames against
+            username (Optional[str]): A username to search for (Jira Server/Data Center)
             projectKeys (str): Comma-separated list of project keys to check for issue assignment permissions
             startAt (int): Index of the first user to return (Default: ``0``)
             maxResults (int): Maximum number of users to return. If maxResults evaluates as False, it will try to get all users in batches. (Default: ``50``)
+            accountId (Optional[str]): Atlassian account ID to search for (Jira Cloud)
 
         Returns:
             ResultList
         """
-        params = {"username": username, "projectKeys": projectKeys}
+        if projectKeys is None:
+            raise TypeError("'projectKeys' is required")
+        if (username is None) == (accountId is None):
+            raise ValueError("Specify exactly one of 'username' or 'accountId'")
+
+        params = {"projectKeys": projectKeys}
+        if accountId is not None:
+            params["accountId"] = accountId
+        if username is not None:
+            params["username"] = username
         return self._fetch_pages(
             User,
             None,
@@ -3980,7 +4697,7 @@ class JIRA:
         startAt: int = 0,
         maxResults: int = 50,
         query: str | None = None,
-    ):
+    ) -> ResultList[User]:
         """Get a list of user Resources that match the search string for assigning or creating issues.
 
         "username" query parameter is deprecated in Jira Cloud; the expected parameter now is "query", which can just be the full email again.
@@ -4046,14 +4763,12 @@ class JIRA:
         avatar_img: bytes,
         contentType: Any | None = None,
         auto_confirm: bool = False,
-    ):
+    ) -> dict[str, Any]:
         """Register an image file as a user avatar.
 
         The avatar created is temporary and must be confirmed before it can be used.
 
-        Avatar images are specified by a filename, size, and file object. By default, the client will attempt to autodetect the picture's content type:
-        this mechanism relies on ``libmagic`` and will not work out of the box on Windows systems
-        (see `Their Documentation <https://filemagic.readthedocs.io/en/latest/guide.html>`_ for details on how to install support).
+        Avatar images are specified by a filename, size, and file object. By default, the client will attempt to autodetect the picture's content type and raises ValueError if it is not BMP, GIF, JPEG, PNG or WBMP.
         The ``contentType`` argument can be used to explicitly set the value
         (note that Jira will reject any type other than the well-known ones for images, e.g. ``image/jpg``, ``image/png``, etc.)
 
@@ -4102,7 +4817,9 @@ class JIRA:
         else:
             return cropping_properties
 
-    def confirm_user_avatar(self, user: str, cropping_properties: dict[str, Any]):
+    def confirm_user_avatar(
+        self, user: str, cropping_properties: dict[str, Any]
+    ) -> dict[str, Any]:
         """Confirm the temporary avatar image previously uploaded with the specified cropping.
 
         After a successful registry with :py:meth:`create_temp_user_avatar`, use this method to confirm the avatar for use.
@@ -4150,7 +4867,7 @@ class JIRA:
     @translate_resource_args
     def delete_remote_link(
         self,
-        issue: str | Issue,
+        issue: str | int | Issue,
         *,
         internal_id: str | None = None,
         global_id: str | None = None,
@@ -4158,7 +4875,7 @@ class JIRA:
         """Delete remote link from issue by internalId or globalId.
 
         Args:
-            issue (str): Key (or Issue) of Issue
+            issue (str | int | Issue): Key (or Issue) of Issue
             internal_id (Optional[str]): InternalID of the remote link to delete
             global_id (Optional[str]): GlobalID of the remote link to delete
 
@@ -4249,7 +4966,7 @@ class JIRA:
     def create_version(
         self,
         name: str,
-        project: str,
+        project: str | Project,
         description: str | None = None,
         releaseDate: Any | None = None,
         startDate: Any | None = None,
@@ -4260,7 +4977,7 @@ class JIRA:
 
         Args:
             name (str): name of the version to create
-            project (str): key of the project to create the version in
+            project (str | Project): key of the project to create the version in
             description (str): a description of the version
             releaseDate (Optional[Any]): the release date assigned to the version
             startDate (Optional[Any]): The start date for the version
@@ -4272,7 +4989,7 @@ class JIRA:
         """
         data = {
             "name": name,
-            "project": project,
+            "project": project.key if isinstance(project, Project) else project,
             "archived": archived,
             "released": released,
         }
@@ -4285,20 +5002,18 @@ class JIRA:
 
         url = self._get_url("version")
         r = self._session.post(url, data=json.dumps(data))
-
-        time.sleep(1)
         version = Version(self._options, self._session, raw=json_loads(r))
         return version
 
     def move_version(
-        self, id: str, after: str | None = None, position: str | None = None
+        self, id: str | int, after: str | None = None, position: str | None = None
     ) -> Version:
         """Move a version within a project's ordered version list and return a new version Resource for it.
 
         One, but not both, of ``after`` and ``position`` must be specified.
 
         Args:
-            id (str): ID of the version to move
+            id (str | int): ID of the version to move
             after (str): the self attribute of a version to place the specified version after (that is, higher in the list)
             position (Optional[str]): the absolute position to move this version to: must be one of ``First``, ``Last``, ``Earlier``, or ``Later``
 
@@ -4311,17 +5026,17 @@ class JIRA:
         elif position is not None:
             data["position"] = position
 
-        url = self._get_url("version/" + id + "/move")
+        url = self._get_url(f"version/{id}/move")
         r = self._session.post(url, data=json.dumps(data))
 
         version = Version(self._options, self._session, raw=json_loads(r))
         return version
 
-    def version(self, id: str, expand: Any | None = None) -> Version:
+    def version(self, id: str | int, expand: Any | None = None) -> Version:
         """Get a version Resource.
 
         Args:
-            id (str): ID of the version to get
+            id (str | int): ID of the version to get
             expand (Optional[Any]): extra information to fetch inside each resource
 
         Returns:
@@ -4334,25 +5049,23 @@ class JIRA:
         version.find(id, params=params)
         return version
 
-    def version_count_related_issues(self, id: str):
+    def version_count_related_issues(self, id: str | int) -> dict[str, Any]:
         """Get a dict of the counts of issues fixed and affected by a version.
 
         Args:
-            id (str): the version to count issues for
+            id (str | int): the version to count issues for
         """
-        r_json: dict[str, Any] = self._get_json("version/" + id + "/relatedIssueCounts")
+        r_json: dict[str, Any] = self._get_json(f"version/{id}/relatedIssueCounts")
         del r_json["self"]  # this isn't really an addressable resource
         return r_json
 
-    def version_count_unresolved_issues(self, id: str):
+    def version_count_unresolved_issues(self, id: str | int) -> int:
         """Get the number of unresolved issues for a version.
 
         Args:
-            id (str): ID of the version to count issues for
+            id (str | int): ID of the version to count issues for
         """
-        r_json: dict[str, Any] = self._get_json(
-            "version/" + id + "/unresolvedIssueCount"
-        )
+        r_json: dict[str, Any] = self._get_json(f"version/{id}/unresolvedIssueCount")
         return r_json["issuesUnresolvedCount"]
 
     # Session authentication
@@ -4393,7 +5106,7 @@ class JIRA:
         return None
 
     # Utilities
-    def _create_http_basic_session(self, username: str, password: str):
+    def _create_http_basic_session(self, username: str, password: str) -> None:
         """Creates a basic http session.
 
         Args:
@@ -4405,14 +5118,14 @@ class JIRA:
         """
         self._session.auth = (username, password)
 
-    def _create_oauth_session(self, oauth: dict[str, Any]):
+    def _create_oauth_session(self, oauth: dict[str, Any]) -> None:
         from oauthlib.oauth1 import SIGNATURE_HMAC_SHA1 as DEFAULT_SHA
         from requests_oauthlib import OAuth1
 
         try:
             from oauthlib.oauth1 import SIGNATURE_RSA as FALLBACK_SHA
         except ImportError:
-            FALLBACK_SHA = DEFAULT_SHA
+            FALLBACK_SHA = DEFAULT_SHA  # type: ignore
             self.log.debug("Fallback SHA 'SIGNATURE_RSA_SHA1' could not be imported.")
 
         for sha_type in (oauth.get("signature_method"), DEFAULT_SHA, FALLBACK_SHA):
@@ -4442,7 +5155,7 @@ class JIRA:
     def _create_kerberos_session(
         self,
         kerberos_options: dict[str, Any] | None = None,
-    ):
+    ) -> None:
         if kerberos_options is None:
             kerberos_options = {}
 
@@ -4463,7 +5176,7 @@ class JIRA:
             mutual_authentication=mutual_authentication
         )
 
-    def _add_client_cert_to_session(self):
+    def _add_client_cert_to_session(self) -> None:
         """Adds the client certificate to the session.
 
         If configured through the constructor.
@@ -4475,7 +5188,7 @@ class JIRA:
         client_cert: str | tuple[str, str] = self._options["client_cert"]
         self._session.cert = client_cert
 
-    def _add_ssl_cert_verif_strategy_to_session(self):
+    def _add_ssl_cert_verify_strategy_to_session(self) -> None:
         """Adds verification strategy for host SSL certificates.
 
         If configured through the constructor.
@@ -4488,13 +5201,13 @@ class JIRA:
         self._session.verify = ssl_cert
 
     @staticmethod
-    def _timestamp(dt: datetime.timedelta | None = None):
+    def _timestamp(dt: datetime.timedelta | None = None) -> int:
         t = datetime.datetime.utcnow()
         if dt is not None:
             t += dt
         return calendar.timegm(t.timetuple())
 
-    def _create_jwt_session(self, jwt: dict[str, Any]):
+    def _create_jwt_session(self, jwt: dict[str, Any]) -> None:
         try:
             jwt_auth = JWTAuth(jwt["secret"], alg="HS256")
         except NameError as e:
@@ -4511,14 +5224,16 @@ class JIRA:
             jwt_auth.add_field(f[0], f[1])
         self._session.auth = jwt_auth
 
-    def _create_token_session(self, token_auth: str):
+    def _create_token_session(self, token_auth: str) -> None:
         """Creates token-based session.
 
         Header structure: "authorization": "Bearer <token_auth>".
         """
-        self._session.auth = TokenAuth(token_auth)
+        self._session.auth = TokenAuth(token_auth, session=self._session)
 
-    def _set_avatar(self, params, url, avatar):
+    def _set_avatar(
+        self, params: dict[str, str] | None, url: str, avatar: str
+    ) -> Response:
         data = {"id": avatar}
         return self._session.put(url, params=params, data=json.dumps(data))
 
@@ -4536,7 +5251,11 @@ class JIRA:
         """
         options = self._options.copy()
         options.update(
-            {"path": path, "rest_api_version": "latest", "rest_path": "internal"}
+            {
+                "path": path,
+                "rest_api_version": "latest",
+                "rest_path": "internal",
+            }
         )
         return base.format(**options)
 
@@ -4578,7 +5297,7 @@ class JIRA:
         params: dict[str, Any] | None = None,
         base: str = JIRA_BASE_URL,
         use_post: bool = False,
-    ):
+    ) -> Any:
         """Get the json for a given path and params.
 
         Args:
@@ -4606,14 +5325,14 @@ class JIRA:
     def _find_for_resource(
         self,
         resource_cls: Any,
-        ids: tuple[str, ...] | tuple[str | int, str] | int | str,
-        expand=None,
+        ids: tuple[str | int | Resource, ...] | int | str | Resource,
+        expand: str | None = None,
     ) -> Any:
         """Uses the find method of the provided Resource class.
 
         Args:
             resource_cls (Any): Any instance of :py:class`Resource`
-            ids (Union[Tuple[str, str], int, str]): The arguments to the Resource's ``find()``
+            ids (tuple[str | int | Resource, ...] | int | str | Resource): The arguments to the Resource's ``find()``
             expand ([type], optional): The value for the expand property in the Resource's ``find()`` params. Defaults to None.
 
         Raises:
@@ -4622,78 +5341,46 @@ class JIRA:
         Returns:
             Any: A class of the same type as ``resource_cls``
         """
+        # str() of an Issue or Project is its key.
+        find_ids: tuple[str | int, ...] | int | str
+        if isinstance(ids, tuple):
+            find_ids = tuple(str(i) if isinstance(i, Resource) else i for i in ids)
+        else:
+            find_ids = str(ids) if isinstance(ids, Resource) else ids
         resource = resource_cls(self._options, self._session)
         params = {}
         if expand is not None:
             params["expand"] = expand
-        resource.find(id=ids, params=params)
+        resource.find(id=find_ids, params=params)
         if not resource:
             raise JIRAError("Unable to find resource %s(%s)", resource_cls, str(ids))
         return resource
 
-    def _try_magic(self):
-        try:
-            import weakref
-
-            import magic
-        except ImportError:
-            self._magic = None
-        else:
-            try:
-                _magic = magic.Magic(flags=magic.MAGIC_MIME_TYPE)
-
-                def cleanup(x):
-                    _magic.close()
-
-                self._magic_weakref = weakref.ref(self, cleanup)
-                self._magic = _magic
-            except TypeError:
-                self._magic = None
-            except AttributeError:
-                self._magic = None
-
-    def _get_mime_type(self, buff: bytes) -> str | None:
-        """Get the MIME type for a given stream of bytes.
+    def _get_mime_type(self, buff: bytes) -> str:
+        """Get the MIME type for a given stream of bytes of an avatar.
 
         Args:
             buff (bytes): Stream of bytes
 
         Returns:
-            Optional[str]: the MIME type
-        """
-        if self._magic is not None:
-            return self._magic.id_buffer(buff)
-        # The post-pillow fallback (#1891) wrote bytes to a TemporaryFile
-        # and called mimetypes.guess_type(f.name) - but tempfiles have a
-        # `.tmp` extension, so guess_type always returned None and avatar
-        # uploads broke. Pick a real extension from the magic bytes,
-        # write to a NamedTemporaryFile with that suffix, and let
-        # mimetypes do its job.
-        suffix_for_magic = (
-            (b"\x89PNG\r\n\x1a\n", ".png"),
-            (b"\xff\xd8\xff", ".jpg"),
-            (b"GIF87a", ".gif"),
-            (b"GIF89a", ".gif"),
-            (b"BM", ".bmp"),
-        )
-        suffix = next((s for m, s in suffix_for_magic if buff.startswith(m)), None)
-        if suffix is None and buff[:4] == b"RIFF" and buff[8:12] == b"WEBP":
-            suffix = ".webp"
-        if suffix is None:
-            self.log.warning(
-                "Couldn't detect content type of avatar image"
-                ". Specify the 'contentType' parameter explicitly."
-            )
-            return None
-        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
-            f.write(buff)
-            name = f.name
-        try:
-            return mimetypes.guess_type(name)[0]
-        finally:
-            os.unlink(name)
+            str: the MIME type
 
-    def rename_user(self, old_user: str, new_user: str):
+        Raises:
+            ValueError: if the bytes are not one of the formats Jira documents.
+                Jira rejects an avatar upload without a content type, so the
+                request would fail anyway.
+        """
+        for signature, mime_type in _AVATAR_SIGNATURES:
+            if buff.startswith(signature):
+                return mime_type
+        if _is_wbmp(buff):
+            return "image/vnd.wap.wbmp"
+        raise ValueError(
+            "Couldn't detect the avatar image format. Jira accepts BMP, GIF,"
+            " JPEG, PNG and WBMP. Specify the 'contentType' parameter explicitly."
+        )
+
+    def rename_user(self, old_user: str, new_user: str) -> None:
         """Rename a Jira user.
 
         Args:
@@ -4926,7 +5613,7 @@ class JIRA:
         file_size = int(status["size"])
         return perc_complete >= 100 and file_size > 0
 
-    def backup_download(self, filename: str | None = None):
+    def backup_download(self, filename: str | None = None) -> None:
         """Download backup file from WebDAV (cloud only)."""
         if not self._is_cloud:
             self.log.warning("This functionality is not available in Server version")
@@ -4984,12 +5671,12 @@ class JIRA:
         return self._myself[field]
 
     def delete_project(
-        self, pid: str | Project, enable_undo: bool = True
+        self, pid: str | int | Project, enable_undo: bool = True
     ) -> bool | None:
         """Delete project from Jira.
 
         Args:
-            pid (Union[str, Project]): Jira projectID or Project or slug.
+            pid (str | int | Project): Jira projectID or Project or slug.
             enable_undo (bool): Jira Cloud only. True moves to 'Trash'. False permanently deletes.
 
         Raises:
@@ -5011,7 +5698,7 @@ class JIRA:
             raise JIRAError("Project not found in Jira")
         return r.ok
 
-    def _gain_sudo_session(self, options, destination):
+    def _gain_sudo_session(self, options: dict[str, str], destination: str) -> Response:
         url = self.server_url + "/secure/admin/WebSudoAuthenticate.jspa"
 
         if not self._session.auth:
@@ -5049,7 +5736,7 @@ class JIRA:
         return templates
 
     @cache
-    def permissionschemes(self):
+    def permissionschemes(self) -> list[dict[str, Any]]:
         url = self._get_url("permissionscheme")
 
         r = self._session.get(url)
@@ -5058,21 +5745,60 @@ class JIRA:
         return data["permissionSchemes"]
 
     @cache
-    def issue_type_schemes(self) -> list[IssueTypeScheme]:
+    def issue_type_schemes(
+        self, expand_projects: bool = False, expand_issue_types: bool = False
+    ) -> list[dict[str, Any]]:
         """Get all issue type schemes defined (Admin required).
 
+        Args:
+            expand_projects (bool): Include the projects each scheme is assigned to.
+              Jira Cloud only: Server and Data Center warn and ignore it, use
+              :py:meth:`get_issue_type_scheme_associations` there instead.
+            expand_issue_types (bool): Include the issue types of each scheme.
+
         Returns:
-            List[IssueTypeScheme]: All the Issue Type Schemes available to the currently logged in user.
+            List[Dict[str, Any]]: The raw issue type schemes. Cloud wraps each expanded
+            field in a page object (``{"values": [...], "isLast": ...}``) that holds only
+            the first page, Server and Data Center give a plain list.
         """
-        url = self._get_url("issuetypescheme")
+        # Cloud pages the schemes under "values" and expands "projects" and "issueTypes":
+        # https://developer.atlassian.com/cloud/jira/platform/rest/v2/api-group-issue-type-schemes/#api-rest-api-2-issuetypescheme-get
+        # Server and DC return every scheme under "schemes" in one response, and only
+        # expand issue types, as "schemes.issueTypes":
+        # https://developer.atlassian.com/server/jira/platform/rest/v11002/api-group-issuetypescheme/
+        if self._is_cloud:
+            expand = [
+                name
+                for name, wanted in (
+                    ("projects", expand_projects),
+                    ("issueTypes", expand_issue_types),
+                )
+                if wanted
+            ]
+            schemes = self._fetch_pages(
+                IssueTypeScheme,
+                "values",
+                "issuetypescheme",
+                maxResults=False,
+                params={"expand": ",".join(expand)} if expand else None,
+            )
+            return [scheme.raw for scheme in schemes if scheme.raw is not None]
 
-        r = self._session.get(url)
-        data: dict[str, Any] = json_loads(r)
-
+        if expand_projects:
+            warnings.warn(
+                "issue_type_schemes() ignored expand_projects: Jira Server and Data"
+                " Center cannot expand projects here. Use"
+                " get_issue_type_scheme_associations() instead.",
+                stacklevel=2,
+            )
+        data: dict[str, Any] = self._get_json(
+            "issuetypescheme",
+            params={"expand": "schemes.issueTypes"} if expand_issue_types else None,
+        )
         return data["schemes"]
 
     @cache
-    def issuesecurityschemes(self):
+    def issuesecurityschemes(self) -> list[dict[str, Any]]:
         url = self._get_url("issuesecurityschemes")
 
         r = self._session.get(url)
@@ -5081,7 +5807,7 @@ class JIRA:
         return data["issueSecuritySchemes"]
 
     @cache
-    def projectcategories(self):
+    def projectcategories(self) -> list[dict[str, Any]]:
         url = self._get_url("projectCategory")
 
         r = self._session.get(url)
@@ -5090,7 +5816,7 @@ class JIRA:
         return data
 
     @cache
-    def avatars(self, entity="project"):
+    def avatars(self, entity: str = "project") -> list[dict[str, Any]]:
         url = self._get_url(f"avatar/{entity}/system")
 
         r = self._session.get(url)
@@ -5099,7 +5825,7 @@ class JIRA:
         return data["system"]
 
     @cache
-    def notificationschemes(self):
+    def notificationschemes(self) -> list[dict[str, Any]]:
         # TODO(ssbarnea): implement pagination support
         url = self._get_url("notificationscheme")
 
@@ -5108,7 +5834,7 @@ class JIRA:
         return data["values"]
 
     @cache
-    def screens(self):
+    def screens(self) -> list[dict[str, Any]]:
         # TODO(ssbarnea): implement pagination support
         url = self._get_url("screens")
 
@@ -5117,7 +5843,7 @@ class JIRA:
         return data["values"]
 
     @cache
-    def workflowscheme(self):
+    def workflowscheme(self) -> Any:
         # TODO(ssbarnea): implement pagination support
         url = self._get_url("workflowschemes")
 
@@ -5126,7 +5852,7 @@ class JIRA:
         return data  # ['values']
 
     @cache
-    def workflows(self):
+    def workflows(self) -> Any:
         # TODO(ssbarnea): implement pagination support
         url = self._get_url("workflow")
 
@@ -5134,7 +5860,7 @@ class JIRA:
         data = json_loads(r)
         return data  # ['values']
 
-    def delete_screen(self, id: str):
+    def delete_screen(self, id: str) -> dict[str, Any]:
         url = self._get_url(f"screens/{id}")
 
         r = self._session.delete(url)
@@ -5143,7 +5869,7 @@ class JIRA:
         self.screens.cache_clear()
         return data
 
-    def delete_permissionscheme(self, id: str):
+    def delete_permissionscheme(self, id: str) -> dict[str, Any]:
         url = self._get_url(f"permissionscheme/{id}")
 
         r = self._session.delete(url)
@@ -5180,7 +5906,7 @@ class JIRA:
         notificationScheme: int = 10000,
         categoryId: int | None = None,
         url: str = "",
-    ):
+    ) -> dict[str, Any]:
         """Create a project with the specified parameters.
 
         Args:
@@ -5202,7 +5928,7 @@ class JIRA:
             url (Optional[str]): A link to information about the project, such as documentation.
 
         Returns:
-            Union[bool,int]: Should evaluate to False if it fails otherwise it will be the new project id.
+            Dict[str, Any]: The ``id``, ``key`` and ``self`` URL of the new project.
         """
         template_key = None
 
@@ -5358,7 +6084,7 @@ class JIRA:
         active: bool = True,
         ignore_existing: bool = False,
         application_keys: list | None = None,
-    ):
+    ) -> bool:
         """Create a new Jira user.
 
         Args:
@@ -5466,9 +6192,10 @@ class JIRA:
         data: list[dict[str, Any]] = json_loads(r)
         return data
 
+    # cspell:ignore idalko
     # Experimental support for iDalko Grid, expect API to change as it's using private
     # APIs currently https://support.idalko.com/browse/IGRID-1017
-    def get_igrid(self, issueid: str, customfield: str, schemeid: str):
+    def get_igrid(self, issueid: str, customfield: str, schemeid: str) -> Any:
         url = self.server_url + "/rest/idalko-igrid/1.0/datagrid/data"
         if str(customfield).isdigit():
             customfield = f"customfield_{customfield}"
@@ -5491,7 +6218,7 @@ class JIRA:
         maxResults: int = 50,
         type: str | None = None,
         name: str | None = None,
-        projectKeyOrID=None,
+        projectKeyOrID: str | int | Project | None = None,
     ) -> ResultList[Board]:
         """Get a list of board resources.
 
@@ -5505,13 +6232,13 @@ class JIRA:
         Returns:
             ResultList[Board]
         """
-        params = {}
+        params: dict[str, str | int] = {}
         if type:
             params["type"] = type
         if name:
             params["name"] = name
         if projectKeyOrID:
-            params["projectKeyOrId"] = projectKeyOrID
+            params["projectKeyOrId"] = str(projectKeyOrID)
 
         return self._fetch_pages(
             Board,
@@ -5526,7 +6253,7 @@ class JIRA:
     @translate_resource_args
     def sprints(
         self,
-        board_id: int,
+        board_id: int | str,
         extended: bool | None = None,
         startAt: int = 0,
         maxResults: int = 50,
@@ -5535,7 +6262,7 @@ class JIRA:
         """Get a list of sprint Resources.
 
         Args:
-            board_id (int): the board to get sprints from
+            board_id (int | str): the board to get sprints from
             extended (bool): Deprecated.
             startAt (int): the index of the first sprint to return (0 based)
             maxResults (int): the maximum number of sprints to return
@@ -5576,8 +6303,10 @@ class JIRA:
         Returns:
             Dict[str, Dict[str, Any]]: dictionary of sprints with the sprint name as key
         """
-        sprints = {}
+        sprints: dict[str, dict[str, Any]] = {}
         for s in self.sprints(id, extended=extended, state=state):
+            if s.raw is None:
+                raise JIRAError(f"A sprint on board id {id} has no data")
             if s.name not in sprints:
                 sprints[s.name] = s.raw
             else:
@@ -5626,23 +6355,31 @@ class JIRA:
 
         return json_loads(r)
 
-    def incompletedIssuesEstimateSum(self, board_id: str, sprint_id: str):
-        """Return the total incompleted points this sprint."""
+    def incompletedIssuesEstimateSum(
+        self, board_id: int | str, sprint_id: int | str
+    ) -> float | None:
+        """Return the summed estimate of the issues not completed in the sprint.
+
+        The sum is in the board's estimation unit, so seconds for time estimates.
+
+        Returns:
+            Optional[float]: ``None`` when none of the issues has an estimate.
+        """
         data: dict[str, Any] = self._get_json(
             f"rapid/charts/sprintreport?rapidViewId={board_id}&sprintId={sprint_id}",
-            base=self.AGILE_BASE_URL,
+            base=self.GREENHOPPER_BASE_URL,
         )
-        return data["contents"]["incompletedIssuesEstimateSum"]["value"]
+        return data["contents"]["issuesNotCompletedEstimateSum"].get("value")
 
-    def removed_issues(self, board_id: str, sprint_id: str):
-        """Return the completed issues for the sprint.
+    def removed_issues(self, board_id: int | str, sprint_id: int | str) -> list[Issue]:
+        """Return the removed issues for the sprint.
 
         Returns:
             List[Issue]
         """
         r_json: dict[str, Any] = self._get_json(
             f"rapid/charts/sprintreport?rapidViewId={board_id}&sprintId={sprint_id}",
-            base=self.AGILE_BASE_URL,
+            base=self.GREENHOPPER_BASE_URL,
         )
         issues = [
             Issue(self._options, self._session, raw_issues_json)
@@ -5651,30 +6388,59 @@ class JIRA:
 
         return issues
 
-    def removedIssuesEstimateSum(self, board_id: str, sprint_id: str):
-        """Return the total incompleted points this sprint."""
+    def completed_issues(
+        self, board_id: int | str, sprint_id: int | str
+    ) -> list[Issue]:
+        """Return the completed issues for the sprint.
+
+        Returns:
+            List[Issue]
+        """
+        r_json: dict[str, Any] = self._get_json(
+            f"rapid/charts/sprintreport?rapidViewId={board_id}&sprintId={sprint_id}",
+            base=self.GREENHOPPER_BASE_URL,
+        )
+        issues = [
+            Issue(self._options, self._session, raw_issues_json)
+            for raw_issues_json in r_json["contents"]["completedIssues"]
+        ]
+
+        return issues
+
+    def removedIssuesEstimateSum(
+        self, board_id: int | str, sprint_id: int | str
+    ) -> float | None:
+        """Return the summed estimate of the issues removed from the sprint.
+
+        The sum is in the board's estimation unit, so seconds for time estimates.
+
+        Returns:
+            Optional[float]: ``None`` when none of the issues has an estimate.
+        """
         data: dict[str, Any] = self._get_json(
             f"rapid/charts/sprintreport?rapidViewId={board_id}&sprintId={sprint_id}",
-            base=self.AGILE_BASE_URL,
+            base=self.GREENHOPPER_BASE_URL,
         )
-        return data["contents"]["puntedIssuesEstimateSum"]["value"]
+        return data["contents"]["puntedIssuesEstimateSum"].get("value")
 
     # TODO(ssbarnea): remove sprint_info() method, sprint() method suit the convention more
-    def sprint_info(self, board_id: str, sprint_id: str) -> dict[str, Any]:
+    def sprint_info(self, board_id: int | str, sprint_id: int | str) -> dict[str, Any]:
         """Return the information about a sprint.
 
         Args:
-            board_id (str): the board retrieving issues from. Deprecated and ignored.
-            sprint_id (str): the sprint retrieving issues from
+            board_id (int | str): the board retrieving issues from. Deprecated and ignored.
+            sprint_id (int | str): the sprint retrieving issues from
 
         Returns:
             Dict[str, Any]
         """
         sprint = Sprint(self._options, self._session)
         sprint.find(sprint_id)
+        if sprint.raw is None:
+            raise JIRAError(f"Sprint {sprint_id} has no data")
         return sprint.raw
 
-    def sprint(self, id: int) -> Sprint:
+    def sprint(self, id: int | str) -> Sprint:
         """Return the information about a sprint.
 
         Args:
@@ -5688,7 +6454,7 @@ class JIRA:
         return sprint
 
     # TODO(ssbarnea): remove this as we do have Board.delete()
-    def delete_board(self, id):
+    def delete_board(self, id: str | int) -> None:
         """Delete an agile board."""
         board = Board(self._options, self._session, raw={"id": id})
         board.delete()
@@ -5696,7 +6462,7 @@ class JIRA:
     def create_board(
         self,
         name: str,
-        filter_id: str,
+        filter_id: int | str,
         project_ids: str | None = None,
         preset: str = "scrum",
         location_type: Literal["user", "project"] = "user",
@@ -5706,7 +6472,7 @@ class JIRA:
 
         Args:
             name (str): name of the Board (<255 characters).
-            filter_id (str): the Filter to use to create the Board.
+            filter_id (int | str): the Filter to use to create the Board.
               Note: if the user does not have the 'Create shared objects' permission and tries to create a shared board,
               a private board will be created instead (remember that board sharing depends on the filter sharing).
             project_ids (str): Deprecated. See location_id.
@@ -5779,7 +6545,9 @@ class JIRA:
 
         return Sprint(self._options, self._session, raw=raw_sprint_json)
 
-    def add_issues_to_sprint(self, sprint_id: int, issue_keys: list[str]) -> Response:
+    def add_issues_to_sprint(
+        self, sprint_id: int | str, issue_keys: list[str]
+    ) -> Response:
         """Add the issues in ``issue_keys`` to the ``sprint_id``.
 
         The sprint must be started but not completed.
@@ -5790,7 +6558,7 @@ class JIRA:
         If a sprint was not started, then have to edit the marker and copy the rank of each issue too.
 
         Args:
-            sprint_id (int): the sprint to add issues to
+            sprint_id (int | str): the sprint to add issues to
             issue_keys (List[str]): the issues to add to the sprint
 
         Returns:
@@ -5862,6 +6630,7 @@ class JIRA:
             other_issue = prev_issue
 
         if not self._rank:
+            # cspell:ignore lexo
             for field in self.fields():
                 if field["name"] == "Rank":
                     if (
@@ -5902,11 +6671,11 @@ class JIRA:
         return self._session.post(url, data=json.dumps(payload))
 
     @translate_resource_args
-    def pinned_comments(self, issue: int | str) -> list[PinnedComment]:
+    def pinned_comments(self, issue: str | int | Issue) -> list[PinnedComment]:
         """Get a list of pinned comment Resources of the issue provided.
 
         Args:
-            issue (Union[int, str]): the issue ID or key to get the comments from
+            issue (str | int | Issue): the issue ID or key to get the comments from
 
         Returns:
             List[PinnedComment]
@@ -5920,11 +6689,13 @@ class JIRA:
         return pinned_comments
 
     @translate_resource_args
-    def pin_comment(self, issue: int | str, comment: int | str, pin: bool) -> Response:
+    def pin_comment(
+        self, issue: str | int | Issue, comment: int | str, pin: bool
+    ) -> Response:
         """Pin/Unpin a comment on the issue.
 
         Args:
-          issue (Union[int, str]): the issue ID or key to get the comments from
+          issue (str | int | Issue): the issue ID or key to get the comments from
           comment (Union[int, str]): the comment ID
           pin (bool): Pin (True) or Unpin (False)
 

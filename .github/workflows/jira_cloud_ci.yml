@@ -34,15 +34,15 @@ jobs:
       # the same Jira Cloud sandbox tenant.
       matrix:
         os: [ubuntu-latest]
-        python-version: ["3.10"]
+        python-version: ["3.11"]
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
 
       - name: Install uv and pin python ${{ matrix.python-version }}
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: true
           python-version: ${{ matrix.python-version }}
@@ -59,7 +59,7 @@ jobs:
         run: uv tool install tox --with tox-uv --with "setuptools>=65.3"
 
       - name: Test with tox
-        # `tr -d .` collapses 3.10 -> 310 since GHA expressions have no string-replace.
+        # `tr -d .` collapses 3.11 -> 311 since GHA expressions have no string-replace.
         run: tox -e "py$(echo '${{ matrix.python-version }}' | tr -d .)" -- -m allow_on_cloud
         env:
           CI_JIRA_TYPE: CLOUD
@@ -69,10 +69,11 @@ jobs:
           CI_JIRA_CLOUD_USER_TOKEN: ${{ secrets.CLOUD_USER_TOKEN }}
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         with:
           # tox writes coverage.xml under .tox/<env>/; codecov's
           # auto-search picks it up from there.
           directory: .tox
           name: ${{ runner.os }}-${{ matrix.python-version }}-Cloud
+          flags: cloud
           fail_ci_if_error: true

@@ -31,19 +31,21 @@ jobs:
       # macOS rows validate arm64 wheels; only the bookend pythons.
       matrix:
         include:
-          - { os: ubuntu-24.04, python-version: "3.10", tox_env: py310 }
           - { os: ubuntu-24.04, python-version: "3.11", tox_env: py311 }
           - { os: ubuntu-24.04, python-version: "3.12", tox_env: py312 }
-          - { os: macos-14,     python-version: "3.10", tox_env: py310 }
-          - { os: macos-14,     python-version: "3.12", tox_env: py312 }
+          - { os: ubuntu-24.04, python-version: "3.13", tox_env: py313 }
+          - { os: ubuntu-24.04, python-version: "3.14", tox_env: py314 }
+          - { os: ubuntu-24.04, python-version: "3.15", tox_env: py315 }
+          - { os: macos-14,     python-version: "3.11", tox_env: py311 }
+          - { os: macos-14,     python-version: "3.15", tox_env: py315 }
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # needed by setuptools-scm
           submodules: true
 
       - name: Install uv and pin python ${{ matrix.python-version }}
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: true
           python-version: ${{ matrix.python-version }}
@@ -62,10 +64,10 @@ jobs:
       - name: Install tox
         run: uv tool install tox --with tox-uv --with "setuptools>=65.3"
 
-      - run: tox -e ${{ matrix.tox_env }} -- -k test_unit
+      - run: tox -e ${{ matrix.tox_env }} -- -m unit
 
       - name: Archive logs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: logs-py${{ matrix.python-version }}-${{ matrix.os }}.zip
           include-hidden-files: true
@@ -85,7 +87,7 @@ jobs:
         # https://github.com/actions/toolkit/issues/193
 
   # Tooling envs that don't depend on python version.
-  # `py310-devel` (vs bare `devel`) gives tox-uv a pyXY factor to
+  # `py311-devel` (vs bare `devel`) gives tox-uv a pyXY factor to
   # resolve, avoiding a sys.executable path that uv venv -p rejects.
   extras:
     name: ${{ matrix.tox_env }}
@@ -93,18 +95,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tox_env: [pkg, py310-devel]
+        tox_env: [pkg, py311-devel]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           submodules: true
 
-      - name: Install uv and pin python 3.10
-        uses: astral-sh/setup-uv@v6
+      - name: Install uv and pin python 3.11
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: true
-          python-version: "3.10"
+          python-version: "3.11"
 
       - name: Install bindep system packages (apt)
         run: |
@@ -117,10 +119,10 @@ jobs:
       - name: Install tox
         run: uv tool install tox --with tox-uv --with "setuptools>=65.3"
 
-      - run: tox -e ${{ matrix.tox_env }} ${{ contains(matrix.tox_env, 'devel') && '-- -k test_unit' || '' }}
+      - run: tox -e ${{ matrix.tox_env }} ${{ contains(matrix.tox_env, 'devel') && '-- -m unit' || '' }}
 
       - name: Archive logs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: logs-${{ matrix.tox_env }}.zip
           include-hidden-files: true
@@ -139,29 +141,36 @@ jobs:
           fi
         # https://github.com/actions/toolkit/issues/193
 
-  # Disabled - pre-commit.ci runs the same hooks on every PR.
+  # Runs only the hooks listed in pre-commit.ci's `ci.skip`; pre-commit.ci
+  # runs the rest.
   lint:
-    if: false
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: true
-          python-version: "3.10"
+          python-version: "3.11"
+      - name: Install bindep system packages (apt)
+        run: |
+          sudo apt-get update -y
+          mapfile -t apt_packages < <(uvx bindep -b -f bindep.txt || true)
+          if [ ${#apt_packages[@]} -gt 0 ]; then
+            sudo apt-get install -y --no-install-recommends "${apt_packages[@]}"
+          fi
       - run: uv tool install tox --with tox-uv --with "setuptools>=65.3"
-      - run: tox -e lint
+      - run: tox -e lint -- $(yq '.ci.skip[]' .pre-commit-config.yaml)
 
   # Disabled - Read the Docs builds the docs on every push.
   docs:
     if: false
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: true
-          python-version: "3.10"
+          python-version: "3.11"
       - run: uv tool install tox --with tox-uv --with "setuptools>=65.3"
       - run: tox -e docs
 
@@ -175,15 +184,16 @@ jobs:
     needs:
       - build
       - extras
+      - lint
 
     runs-on: ubuntu-24.04
 
     steps:
       # checkout needed for codecov action which needs codecov.yml file
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Merge logs into a single archive
-        uses: actions/upload-artifact/merge@v4
+        uses: actions/upload-artifact/merge@v7
         with:
           name: logs.zip
           include-hidden-files: true
@@ -192,7 +202,7 @@ jobs:
           separate-directories: true
 
       - name: Download artifacts
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         continue-on-error: true # to allow rerunning this job
         with:
           name: logs.zip
@@ -222,17 +232,19 @@ jobs:
         if: env.CODECOV_TOKEN
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN || env.CODECOV_TOKEN }}
-        uses: codecov/test-results-action@v1
+        uses: codecov/codecov-action@v7
         with:
+          report_type: test_results
           name: ${{ matrix.name }}
           files: "*/tests/output/junit/*.xml"
           fail_ci_if_error: true
           token: ${{ secrets.CODECOV_TOKEN }}
 
       - name: Upload coverage data
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         with:
           name: ${{ matrix.name }}
+          flags: unit
           # verbose: true # optional (default = false)
           fail_ci_if_error: true
           use_oidc: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) }} # cspell:ignore oidc
@@ -243,7 +255,9 @@ jobs:
           jobs: ${{ toJSON(needs) }}
 
       - name: Delete Merged Artifacts
-        uses: actions/upload-artifact/merge@v4
+        # Cleanup only; it intermittently 404s on an already-deleted artifact.
+        continue-on-error: true
+        uses: actions/upload-artifact/merge@v7
         with:
           include-hidden-files: true
           delete-merged: true

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import suppress
 from unittest import mock
 
 import pytest
@@ -19,12 +20,13 @@ from tests.conftest import (
     rndstr,
 )
 
+FILTER_RESULTS_GADGET_KEY = "filter-results-gadget"
+
 
 class DashboardTests(JiraTestCase):
     def setUp(self):
         super().setUp()
         self.dashboards_to_delete = []
-        self.gadget_title = "Filter Results"
         self.dashboard_item_expected_key = "config"
         self.dashboard_item_column_names = "issuetype|issuekey|summary|priority|status"
         self.dashboard_item_num = 5
@@ -35,8 +37,26 @@ class DashboardTests(JiraTestCase):
 
     def tearDown(self):
         for dashboard in self.dashboards_to_delete:
-            dashboard.delete()
+            with suppress(JIRAError):
+                dashboard.delete()
         super().tearDown()
+
+    def _filter_results_gadget(self) -> DashboardGadget:
+        # Cloud renames gadget titles, so match the module key embedded in the uri.
+        gadgets = self.jira.all_dashboard_gadgets()
+        assert gadgets is not None
+        for gadget in gadgets:
+            ident = f"{getattr(gadget, 'uri', '')} {getattr(gadget, 'moduleKey', '')}"
+            if FILTER_RESULTS_GADGET_KEY in ident:
+                return gadget
+        available = "\n".join(
+            f"{getattr(g, 'title', None)!r} uri={getattr(g, 'uri', None)!r}"
+            f" moduleKey={getattr(g, 'moduleKey', None)!r}"
+            for g in gadgets
+        )
+        pytest.fail(
+            f"No gadget matching {FILTER_RESULTS_GADGET_KEY!r}. Available:\n{available}"
+        )
 
     def test_dashboards(self):
         dashboards = self.jira.dashboards()
@@ -127,10 +147,7 @@ class DashboardTests(JiraTestCase):
             name=rndstr(), share_permissions=[{"type": "authenticated"}]
         )
         self.dashboards_to_delete.append(original_dashboard)
-        available_gadgets = self.jira.all_dashboard_gadgets()
-        filter_gadget = next(
-            gadget for gadget in available_gadgets if gadget.title == self.gadget_title
-        )
+        filter_gadget = self._filter_results_gadget()
 
         original_gadget = self.jira.add_gadget_to_dashboard(
             original_dashboard.id,
@@ -171,10 +188,7 @@ class DashboardTests(JiraTestCase):
         )
         self.dashboards_to_delete.append(dashboard)
 
-        available_gadgets = self.jira.all_dashboard_gadgets()
-        filter_gadget = next(
-            gadget for gadget in available_gadgets if gadget.title == self.gadget_title
-        )
+        filter_gadget = self._filter_results_gadget()
         for _ in range(0, gadget_count):
             self.jira.add_gadget_to_dashboard(
                 dashboard.id,
@@ -211,10 +225,7 @@ class DashboardTests(JiraTestCase):
         )
         self.dashboards_to_delete.append(dashboard)
 
-        available_gadgets = self.jira.all_dashboard_gadgets()
-        filter_gadget = next(
-            gadget for gadget in available_gadgets if gadget.title == self.gadget_title
-        )
+        filter_gadget = self._filter_results_gadget()
         gadget = self.jira.add_gadget_to_dashboard(
             dashboard.id,
             color="blue",
@@ -234,10 +245,7 @@ class DashboardTests(JiraTestCase):
         )
         self.dashboards_to_delete.append(dashboard)
 
-        available_gadgets = self.jira.all_dashboard_gadgets()
-        filter_gadget = next(
-            gadget for gadget in available_gadgets if gadget.title == self.gadget_title
-        )
+        filter_gadget = self._filter_results_gadget()
         gadget = self.jira.add_gadget_to_dashboard(
             dashboard.id,
             color="blue",
@@ -261,17 +269,13 @@ class DashboardTests(JiraTestCase):
             name=rndstr(), share_permissions=[{"type": "authenticated"}]
         )
         self.dashboards_to_delete.append(dashboard)
-        available_gadgets = self.jira.all_dashboard_gadgets()
-        filter_gadget = next(
-            gadget for gadget in available_gadgets if gadget.title == self.gadget_title
-        )
+        filter_gadget = self._filter_results_gadget()
         gadget = self.jira.add_gadget_to_dashboard(
             dashboard.id,
             color="blue",
             ignore_uri_and_module_key_validation=True,
             uri=filter_gadget.uri,
         )
-
         gadget = gadget.update(dashboard.id, color=new_color)
         self.assertEqual(gadget.color, new_color)
         self.assertEqual(gadget.raw["color"], new_color)
@@ -285,10 +289,7 @@ class DashboardTests(JiraTestCase):
         )
         self.dashboards_to_delete.append(dashboard)
 
-        available_gadgets = self.jira.all_dashboard_gadgets()
-        filter_gadget = next(
-            gadget for gadget in available_gadgets if gadget.title == self.gadget_title
-        )
+        filter_gadget = self._filter_results_gadget()
         gadget = self.jira.add_gadget_to_dashboard(
             dashboard.id,
             color="blue",
@@ -339,10 +340,7 @@ class DashboardTests(JiraTestCase):
         )
         self.dashboards_to_delete.append(dashboard)
 
-        available_gadgets = self.jira.all_dashboard_gadgets()
-        filter_gadget = next(
-            gadget for gadget in available_gadgets if gadget.title == self.gadget_title
-        )
+        filter_gadget = self._filter_results_gadget()
         gadget = self.jira.add_gadget_to_dashboard(
             dashboard.id,
             color="blue",
@@ -394,3 +392,14 @@ class DashboardTests(JiraTestCase):
             )
 
         assert ex.value.status_code == 404
+
+
+@pytest.mark.unit
+class TestDashboardOffline:
+    def test_update_of_unloaded_dashboard_item_property_raises(self):
+        session = mock.Mock()
+        prop = DashboardItemProperty({"server": "https://jira.example.net"}, session)
+
+        with pytest.raises(JIRAError, match="not loaded"):
+            prop.update("1", "2", {"this": "that"})
+        session.put.assert_not_called()

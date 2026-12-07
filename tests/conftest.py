@@ -12,14 +12,17 @@ import sys
 import time
 import unittest
 import weakref
+from pathlib import Path
 from time import sleep
 from typing import Any, Callable
 
 import pytest
 from flaky import flaky
 
+import jira.client
 from jira import JIRA
 from jira.exceptions import JIRAError
+from jira.resources import Project
 
 TEST_ROOT = os.path.dirname(__file__)
 TEST_ICON_PATH = os.path.join(TEST_ROOT, "icon.png")
@@ -72,9 +75,7 @@ def min_jira_version(
         def _wrapper(self: JiraTestCase, *args: Any, **kwargs: Any) -> Any:
             if self.jira._version < version:
                 actual = ".".join(map(str, self.jira._version))
-                pytest.skip(
-                    f"not compatible with Jira < {required} (live is {actual})"
-                )
+                pytest.skip(f"not compatible with Jira < {required} (live is {actual})")
             return test(self, *args, **kwargs)
 
         return _wrapper
@@ -410,3 +411,132 @@ def no_fields(monkeypatch):
     We don't need the features of a MagicMock, hence we don't use it here.
     """
     monkeypatch.setattr(JIRA, "fields", lambda *args, **kwargs: [])
+
+
+@pytest.fixture(scope="module")
+def test_manager() -> JiraTestManager:
+    return JiraTestManager()
+
+
+@pytest.fixture()
+def cl_admin(test_manager: JiraTestManager) -> jira.client.JIRA:
+    return test_manager.jira_admin
+
+
+@pytest.fixture()
+def cl_normal(test_manager: JiraTestManager) -> jira.client.JIRA:
+    return test_manager.jira_normal
+
+
+@pytest.fixture(scope="function")
+def slug(request: pytest.FixtureRequest, cl_admin: jira.client.JIRA):
+    """Project slug."""
+    slug = get_unique_project_name()
+    project_name = f"Test user={getpass.getuser()} key={slug} A"
+
+    proj: Project | dict[str, Any]
+    try:
+        proj = cl_admin.project(slug)
+    except JIRAError:
+        proj = cl_admin.create_project(slug, project_name)
+    assert proj
+
+    yield slug
+    try:
+        cl_admin.delete_project(slug, enable_undo=False)
+    except (ValueError, JIRAError):
+        # Some tests have project already removed, so we stay silent
+        pass
+
+
+@pytest.fixture(scope="session")
+def stream_logger():
+    logger = logging.getLogger("test_logger")
+    logger.addHandler(logging.StreamHandler())
+    return logger
+
+
+@pytest.fixture(scope="session")
+def mock_jira_client(stream_logger):
+    class MockClient(jira.client.JIRA):
+        def __init__(self, is_cloud=False):
+            self.is_cloud = is_cloud
+            self.log = stream_logger
+
+        @property
+        def _is_cloud(self):
+            return self.is_cloud
+
+        @jira.client.cloud_api
+        def mock_cloud_only_method(self, *args, **kwargs):
+            return args, kwargs
+
+        @jira.client.experimental_atlassian_api
+        def mock_experimental_method(self, *args, **kwargs):
+            return args, kwargs
+
+        @jira.client.experimental_atlassian_api
+        def mock_method_raises_jira_error(self, *args, **kwargs):
+            raise JIRAError(**kwargs)
+
+    return MockClient
+
+
+@pytest.fixture()
+def offline_jira(no_fields) -> jira.client.JIRA:
+    return jira.client.JIRA(
+        server="https://jira.atlassian.com", get_server_info=False, validate=False
+    )
+
+
+# fixturenames includes indirect fixtures, so these cover cl_admin, slug and the probes.
+LIVE_FIXTURES = frozenset({"test_manager", "jira_admin"})
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Keep ``-m unit`` (the offline CI job) equal to the tests that need no Jira."""
+    errors = []
+    for item in items:
+        if not isinstance(item, pytest.Function):
+            continue
+        unit = item.get_closest_marker("unit") is not None
+        live_only = item.get_closest_marker("live_only") is not None
+        needs_jira = bool(LIVE_FIXTURES.intersection(item.fixturenames)) or (
+            item.cls is not None and issubclass(item.cls, JiraTestCase)
+        )
+        if unit and (needs_jira or live_only):
+            errors.append(
+                f"{item.nodeid}: marked unit but needs Jira or is live_only; drop "
+                "the unit mark (or move the test out of the unit-marked class/module)."
+            )
+        elif not (unit or needs_jira or live_only):
+            errors.append(
+                f"{item.nodeid}: needs no Jira, so the offline job must run it; mark "
+                "it, its class or its module with pytest.mark.unit, or mark it "
+                "@pytest.mark.live_only(reason=...)."
+            )
+    if errors:
+        raise pytest.UsageError("\n".join(errors))
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--run-api-probe",
+        action="store_true",
+        default=False,
+        help="collect tests/api_probe, which create and delete data on CI_JIRA_URL "
+        "(JIRA_API_PROBE=1 does the same)",
+    )
+
+
+def api_probe_enabled(config: pytest.Config) -> bool:
+    return bool(config.getoption("--run-api-probe")) or (
+        os.environ.get("JIRA_API_PROBE") == "1"
+    )
+
+
+def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
+    if collection_path.name == "api_probe" and not api_probe_enabled(config):
+        return True
+    return None

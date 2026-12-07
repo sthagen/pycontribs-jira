@@ -2,8 +2,23 @@
 build-backend = "setuptools.build_meta"
 requires = ["setuptools >= 60.0.0", "setuptools_scm[toml] >= 7.0.0"]
 
+[dependency-groups]
+lint = [
+  "codespell>=2.4.2",
+  "ipython",
+  "mypy>=1.19.1",
+  "prek",
+  "requests_jwt",
+  "ruff>=0.15.6",
+  "tomli>=2.4.0",
+  "types-defusedxml",
+  "types-oauthlib",
+  "types-requests",
+  "types-requests-oauthlib"
+]
+
 [project]
-authors = [{email = "ben.speakmon@gmail.com", name = "Ben Speakmon"}]
+authors = [{ email = "ben.speakmon@gmail.com", name = "Ben Speakmon" }]
 classifiers = [
   "Development Status :: 5 - Production/Stable",
   "Environment :: Other Environment",
@@ -14,9 +29,11 @@ classifiers = [
   "Programming Language :: Python",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
-  "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Topic :: Software Development :: Libraries :: Python Modules",
   "Topic :: Internet :: WWW/HTTP"
 ]
@@ -25,15 +42,14 @@ dependencies = [
   "packaging",
   "requests-oauthlib>=1.1.0",
   "requests>=2.10.0",
-  "requests_toolbelt",
-  "typing_extensions>=3.7.4.2"
+  "requests_toolbelt"
 ]
 description = "Python library for interacting with JIRA via REST APIs."
 dynamic = ["version"]
 keywords = ["api", "atlassian", "jira", "rest", "web"]
-maintainers = [{email = "sorin.sbarnea@gmail.com", name = "Sorin Sbarnea"}]
+maintainers = [{ email = "sorin.sbarnea@gmail.com", name = "Sorin Sbarnea" }]
 name = "jira"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 
 [project.optional-dependencies]
 async = ["requests-futures>=0.9.7"]
@@ -48,7 +64,6 @@ docs = [
   "furo"
 ]
 opt = [
-  "filemagic>=1.6",
   "PyJWT",
   "requests_jwt",
   # gssapi (pulled transitively) needs MIT/Heimdal headers at install
@@ -102,8 +117,10 @@ check-filenames = true
 check-hidden = true
 enable-colors = true
 ignore-words = [".config/dictionary.txt"]
+ignore-words-list = ["CAs", "assertIn", "master"]
 quiet-level = 0
 skip = [
+  "./.cache",
   "./.eggs",
   "./.git",
   "./.mypy_cache",
@@ -115,9 +132,11 @@ skip = [
   "./tests/icon.png",
   ".DS_Store",
   ".ruff_cache",
+  ".venv",
   "AUTHORS",
   "ChangeLog",
   "__pycache__",
+  "amps-standalone-jira-LATEST",
   "coverage.xml",
   "dist",
   "uv.lock"
@@ -148,10 +167,24 @@ packages = """
 jira"""
 
 [tool.mypy]
+cache_dir = "./.cache/.mypy"
 check_untyped_defs = true
+exclude = ["build", ".tox"]
+files = ["jira", "tests"]
+follow_untyped_imports = true
 namespace_packages = true
-python_version = "3.10"
+python_version = "3.11"
 warn_unused_configs = true
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+disallow_incomplete_defs = true
+disallow_untyped_defs = true
+module = ["jira", "jira.*"]
+
+[[tool.mypy.overrides]]
+ignore_missing_imports = true
+module = "requests_kerberos"
 
 [[tool.mypy.overrides]]
 check_untyped_defs = false
@@ -162,7 +195,12 @@ module = "tests.*"
 addopts = '''-p no:xdist --durations=10 --tb=long -rxX -v --color=yes'''
 # avoid useless warnings related to coverage skips
 filterwarnings = ["ignore::pytest.PytestWarning"]
-markers = ["allow_on_cloud: opt in for the test to run on Jira Cloud"]
+markers = [
+  "allow_on_cloud: opt in for the test to run on Jira Cloud",
+  "api_probe: dev-only checks of live response shapes, run with --run-api-probe or JIRA_API_PROBE=1",
+  "live_only(reason): needs no Jira instance, but is kept out of the offline job (-m unit)",
+  "unit: needs no Jira instance; the offline CI job runs only these (-m unit)"
+]
 minversion = "6.0"
 python_files = ["test_*.py", "tests.py"]
 # these are important for distributed testing, to speed up their execution we minimize what we sync
@@ -177,8 +215,8 @@ timeout = 80
 line-length = 88
 # The source code paths to consider, e.g., when resolving first- vs. third-party imports
 src = ["jira", "tests"]
-# Assume Python 3.10 (minimum supported)
-target-version = "py310"
+# Assume Python 3.11 (minimum supported)
+target-version = "py311"
 
 [tool.ruff.lint]
 # Allow unused variables when underscore-prefixed.
@@ -233,7 +271,7 @@ zip-safe = false
 jira = ["jira/py.typed"]
 
 [tool.setuptools.packages]
-find = {namespaces = false}
+find = { namespaces = false }
 
 [tool.setuptools_scm]
 # To prevent accidental pick of mobile version tags such 'v6'
@@ -255,6 +293,8 @@ sort_inline_tables = true
 sort_table_keys = true
 
 [tool.uv]
+default-groups = "all"
+package = true
 
 [tool.uv.pip]
 custom-compile-command = "tox run -e deps"

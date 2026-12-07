@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import os
 import pickle
+import unittest
 from time import sleep
 from typing import cast
 from unittest import mock
@@ -296,10 +297,8 @@ class ServerInfoTests(JiraTestCase):
         self.assertIn("version", server_info)
 
 
-class OtherTests(JiraTestCase):
-    def setUp(self) -> None:
-        pass  # we don't need Jira instance here
-
+@pytest.mark.live_only(reason="calls jira.atlassian.com")
+class OtherTests(unittest.TestCase):
     def test_session_invalid_login(self):
         try:
             JIRA(
@@ -344,7 +343,8 @@ class SessionTests(JiraTestCase):
 MIMICKED_BACKEND_BATCH_SIZE = 10
 
 
-class AsyncTests(JiraTestCase):
+@pytest.mark.unit
+class AsyncTests(unittest.TestCase):
     def setUp(self):
         self.jira = JIRA(
             "https://jira.atlassian.com",
@@ -415,9 +415,12 @@ class AsyncTests(JiraTestCase):
         mock_session.get.return_value = responses
         self.jira._session.close()
         self.jira._session = mock_session
-        items = self.jira._fetch_pages(
-            Issue, "issues", "search", start_at, max_results, params=params
-        )
+        # Asserts the plain session calls, so keep requests-futures out of the way
+        # even where it is installed.
+        with mock.patch.object(self.jira, "_futures_session_class", return_value=None):
+            items = self.jira._fetch_pages(
+                Issue, "issues", "search", start_at, max_results, params=params
+            )
 
         actual_calls = [[kall[1], kall[2]] for kall in self.jira._session.method_calls]
         self.assertEqual(actual_calls, expected_calls)
@@ -428,33 +431,35 @@ class AsyncTests(JiraTestCase):
         )
 
 
-@pytest.mark.parametrize(
-    "default_batch_sizes, item_type, expected",
-    [
-        ({Issue: 2}, Issue, 2),
-        ({Resource: 1}, Resource, 1),
-        (
-            {Resource: 1, Issue: None},
-            Issue,
-            None,
-        ),
-        ({Resource: 1}, Dashboard, 1),
-        ({}, Issue, 100),
-        ({}, Resource, 100),
-    ],
-    ids=[
-        "modify Issue default",
-        "modify Resource default",
-        "let backend decide for Issue",
-        "fallback",
-        "default for Issue",
-        "default value for everything else",
-    ],
-)
-def test_get_batch_size(default_batch_sizes, item_type, expected, no_fields):
-    jira = JIRA(default_batch_sizes=default_batch_sizes, get_server_info=False)
+@pytest.mark.unit
+class TestBatchSizeOffline:
+    @pytest.mark.parametrize(
+        "default_batch_sizes, item_type, expected",
+        [
+            ({Issue: 2}, Issue, 2),
+            ({Resource: 1}, Resource, 1),
+            (
+                {Resource: 1, Issue: None},
+                Issue,
+                None,
+            ),
+            ({Resource: 1}, Dashboard, 1),
+            ({}, Issue, 100),
+            ({}, Resource, 100),
+        ],
+        ids=[
+            "modify Issue default",
+            "modify Resource default",
+            "let backend decide for Issue",
+            "fallback",
+            "default for Issue",
+            "default value for everything else",
+        ],
+    )
+    def test_get_batch_size(self, default_batch_sizes, item_type, expected, no_fields):
+        jira = JIRA(default_batch_sizes=default_batch_sizes, get_server_info=False)
 
-    assert jira._get_batch_size(item_type) == expected
+        assert jira._get_batch_size(item_type) == expected
 
 
 def _create_issue_result_json(issue_id, summary, key, **kwargs):
@@ -729,10 +734,8 @@ class UserAdministrationTests(JiraTestCase):
         self.jira.delete_user(self.test_username)
 
 
-class JiraShellTests(JiraTestCase):
-    def setUp(self) -> None:
-        pass  # Jira Instance not required
-
+@pytest.mark.unit
+class JiraShellTests(unittest.TestCase):
     def test_jirashell_command_exists(self):
         result = os.system("jirashell --help")
         self.assertEqual(result, 0)
